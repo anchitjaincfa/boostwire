@@ -142,6 +142,18 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
     }
     seenEmails.set(u.email, u.display_name);
   }
+  const seenHandles = new Map<string, string>();
+  for (const c of corpus.creators) {
+    const prior = seenHandles.get(c.handle);
+    if (prior) {
+      throw new Error(
+        `duplicate creator handle in the generated corpus: "${c.handle}" is used by both ` +
+          `"${prior}" and "${c.display_name}". Near-duplicate personas must be visually similar, ` +
+          `not identical — creator has unique (tenant_id, handle).`,
+      );
+    }
+    seenHandles.set(c.handle, c.display_name);
+  }
 
   const sql = getSql();
 

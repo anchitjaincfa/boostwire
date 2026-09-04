@@ -268,9 +268,24 @@ export function buildCreators(rootSeed: number, count: number): CreatorPersona[]
   const rng = forkRng(rootSeed, 'personas:creators');
   const idRng = forkRng(rootSeed, 'personas:creators:ids');
   const out: CreatorPersona[] = [];
+  // `creator` has `unique (tenant_id, handle)`. Random handle styles over a finite name pool WILL
+  // collide, and "near-duplicate identities" in the corpus spec means visually confusable, not
+  // literally identical. Disambiguate deterministically, without consuming RNG, so the corpus stays
+  // byte-identical for a given seed.
+  const takenHandles = new Set<string>();
+  const uniqueHandle = (base: string): string => {
+    if (!takenHandles.has(base)) { takenHandles.add(base); return base; }
+    for (let n = 2; n < 1000; n++) {
+      const candidate = `${base}${n}`;
+      if (!takenHandles.has(candidate)) { takenHandles.add(candidate); return candidate; }
+    }
+    throw new Error(`could not disambiguate creator handle "${base}"`);
+  };
+
   for (let i = 0; i < count; i++) {
     const c = makeCreator(rng, i);
     c.id = uuidFrom(idRng);
+    c.handle = uniqueHandle(c.handle);
     out.push(c);
   }
 
@@ -278,7 +293,7 @@ export function buildCreators(rootSeed: number, count: number): CreatorPersona[]
   const dup1 = makeCreator(forkRng(rootSeed, 'fixture:neardup:a'), 0);
   dup1.id = uuidFrom(forkRng(rootSeed, 'fixture:neardup:a:id'));
   dup1.displayName = 'Mina Osei';
-  dup1.handle = 'mina.osei';
+  dup1.handle = uniqueHandle('mina.osei');
   dup1.category = 'beauty';
   dup1.bio = CATEGORY_BIO_TEMPLATES.beauty[0];
   dup1.email = 'mina.osei@creatormail.example';
@@ -287,7 +302,7 @@ export function buildCreators(rootSeed: number, count: number): CreatorPersona[]
   const dup2 = makeCreator(forkRng(rootSeed, 'fixture:neardup:b'), 0);
   dup2.id = uuidFrom(forkRng(rootSeed, 'fixture:neardup:b:id'));
   dup2.displayName = 'Mina Osei';
-  dup2.handle = 'mina.osei99';
+  dup2.handle = uniqueHandle('mina.osei99');
   dup2.category = 'fitness';
   dup2.bio = CATEGORY_BIO_TEMPLATES.fitness[0];
   dup2.email = 'contact.minaosei@studiomail.example';
@@ -297,7 +312,7 @@ export function buildCreators(rootSeed: number, count: number): CreatorPersona[]
   const changed = makeCreator(forkRng(rootSeed, 'fixture:handlechange'), 0);
   changed.id = uuidFrom(forkRng(rootSeed, 'fixture:handlechange:id'));
   changed.displayName = 'Foster Prentice';
-  changed.handle = 'foster.builds';
+  changed.handle = uniqueHandle('foster.builds');
   changed.handleHistory = [{ handle: 'fosterprentice', changedAtOffsetDays: -140 }];
   changed.fixtureNote = 'rebranded handle mid-relationship: fosterprentice -> foster.builds, same person/account';
 
