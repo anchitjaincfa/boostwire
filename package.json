@@ -10,7 +10,11 @@
     "typegen": "next typegen",
     "typecheck": "next typegen && tsc --noEmit",
     "test": "vitest run",
-    "verify": "npm run typecheck && npm run test"
+    "verify": "npm run typecheck && npm run test",
+    "gen:sql": "node scripts/gen-sql.mjs",
+    "migrate": "node scripts/migrate.mjs",
+    "assert:tenant": "node scripts/assert-tenant.mjs",
+    "seed": "node --experimental-strip-types scripts/seed.mts"
   },
   "dependencies": {
     "clsx": "2.1.1",
