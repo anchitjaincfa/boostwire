@@ -6,13 +6,19 @@
  */
 import { NextResponse } from 'next/server';
 import { getSql } from '@/lib/db';
+import { requireOperator, auditOperatorAction } from '@/lib/operator-guard';
 import { claimJobs, runJob } from '@/lib/orchestration/evaluator';
 import { loadEvaluationInputs } from '@/lib/queries/console';
 import { systemWallClock } from '@/lib/contract/clock';
 
 export const dynamic = 'force-dynamic';
 
-export async function POST() {
+export async function POST(request: Request) {
+  // Operator-only: this endpoint mutates tenant state.
+  const guardSql = (() => { try { return getSql(); } catch { return null; } })();
+  if (!guardSql) return NextResponse.json({ error: 'not connected' }, { status: 503 });
+  const guard = await requireOperator(guardSql, request);
+  if (!guard.ok) return guard.response;
   try {
     const sql = getSql();
     const results: { jobId: string; ok: boolean; error?: string }[] = [];

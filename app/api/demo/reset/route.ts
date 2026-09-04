@@ -6,6 +6,7 @@
  */
 import { NextResponse } from 'next/server';
 import { getSql } from '@/lib/db';
+import { requireOperator, auditOperatorAction } from '@/lib/operator-guard';
 import { DEMO_TENANT_ID } from '@/lib/contract/tenant';
 
 export const dynamic = 'force-dynamic';
@@ -18,6 +19,11 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  // Operator-only: this endpoint mutates tenant state.
+  const guardSql = (() => { try { return getSql(); } catch { return null; } })();
+  if (!guardSql) return NextResponse.json({ error: 'not connected' }, { status: 503 });
+  const guard = await requireOperator(guardSql, request);
+  if (!guard.ok) return guard.response;
   let body: { confirm?: string } = {};
   try {
     body = (await request.json()) as { confirm?: string };

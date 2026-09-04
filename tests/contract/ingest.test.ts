@@ -155,7 +155,7 @@ describe('credentials never reach a public surface', () => {
     const csv = toLaunchManifestCsv([
       {
         assetUrl: 'https://example.invalid/p/1', creatorHandle: 'maple.and.moss',
-        destinationLegalEntity: 'Northwind Provisions LLC', adAccountId: '7001',
+        destinationLegalEntity: 'Northwind Provisions LLC', adAccountIds: ['7001', '7002'],
         authorizationMethod: 'spark_code', observedWindowStart: '2026-09-01',
         observedWindowEnd: '2026-09-30', importStatus: 'verified',
       },
@@ -165,5 +165,10 @@ describe('credentials never reach a public surface', () => {
     expect(csv.split('\n')[0]).toBe(
       'asset_url,creator_handle,advertiser_legal_entity,ad_account_id,authorization_method,observed_window_start,observed_window_end,import_status',
     );
+    // One row per authorised account: dropping the second would hand the traffic team an
+    // incomplete rights packet.
+    expect(csv.split('\n')).toHaveLength(3);
+    expect(csv).toContain('"7001"');
+    expect(csv).toContain('"7002"');
   });
 });

@@ -21,6 +21,7 @@ import 'server-only';
 import type { Sql } from 'postgres';
 import { z } from 'zod';
 import { enqueue } from '@/lib/orchestration/evaluator';
+import type { OutboxEventType } from '@/lib/contract/events';
 import { jsonbParam } from '@/lib/db';
 import type { DemoInstant } from '@/lib/contract/clock';
 
@@ -29,19 +30,22 @@ import type { DemoInstant } from '@/lib/contract/clock';
  * Seam guard (Codex round 4, W4<->W6): "W4 may send simulator action names such as
  * `change_account`; W6 implements `change_destination`." One list, one spelling, `.strict()`.
  */
+// NOTE: each member carries its OWN `.strict()`. An earlier version intersected the union with
+// `z.object({}).strict()`, which rejects EVERY key — including `action` — so every simulator POST
+// returned 400 and the whole time-travel demo was dead. Strictness belongs on the members.
 export const SimulatorAction = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('advance_clock'), hours: z.number().int().min(1).max(24 * 400) }),
-  z.object({ action: z.literal('rewind_clock'), hours: z.number().int().min(1).max(24 * 400) }),
-  z.object({ action: z.literal('reset_clock') }),
-  z.object({ action: z.literal('revoke_authorization'), authorizationId: z.string().uuid() }),
-  z.object({ action: z.literal('restore_authorization'), authorizationId: z.string().uuid() }),
-  z.object({ action: z.literal('move_ad_to_wrong_account'), observedAdId: z.string().uuid() }),
-  z.object({ action: z.literal('restore_ad_account'), observedAdId: z.string().uuid() }),
-  z.object({ action: z.literal('extend_licence'), licenseTermId: z.string().uuid(), days: z.number().int().min(1).max(365) }),
-  z.object({ action: z.literal('terminate_contract'), licenseTermId: z.string().uuid() }),
-  z.object({ action: z.literal('revoke_evidence'), attestationId: z.string().uuid() }),
-  z.object({ action: z.literal('submit_stop_proof'), licenseTermId: z.string().uuid() }),
-]).and(z.object({}).strict());
+  z.object({ action: z.literal('advance_clock'), hours: z.number().int().min(1).max(24 * 400) }).strict(),
+  z.object({ action: z.literal('rewind_clock'), hours: z.number().int().min(1).max(24 * 400) }).strict(),
+  z.object({ action: z.literal('reset_clock') }).strict(),
+  z.object({ action: z.literal('revoke_authorization'), authorizationId: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('restore_authorization'), authorizationId: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('move_ad_to_wrong_account'), observedAdId: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('restore_ad_account'), observedAdId: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('extend_licence'), licenseTermId: z.string().uuid(), days: z.number().int().min(1).max(365) }).strict(),
+  z.object({ action: z.literal('terminate_contract'), licenseTermId: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('revoke_evidence'), attestationId: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('submit_stop_proof'), licenseTermId: z.string().uuid() }).strict(),
+]);
 export type SimulatorAction = z.infer<typeof SimulatorAction>;
 
 export const SIMULATOR_ACTION_COPY: Record<string, { label: string; effect: string }> = {
@@ -56,6 +60,21 @@ export const SIMULATOR_ACTION_COPY: Record<string, { label: string; effect: stri
   terminate_contract: { label: 'Terminate the contract', effect: 'Ends the agreement. The platform code may still work — termination does not disable it.' },
   revoke_evidence: { label: 'Revoke an attestation', effect: 'Removes one side of a corroborated fact. Coverage falls back to unproven, not to broken.' },
   submit_stop_proof: { label: 'Submit proof of deletion', effect: 'Supplies deletion evidence for every consuming ad and closes the wind-down.' },
+};
+
+/** Which contract event each simulator action actually represents. */
+const OUTBOX_TYPE_FOR_ACTION: Record<string, OutboxEventType> = {
+  advance_clock: 'clock.advanced',
+  rewind_clock: 'clock.advanced',
+  reset_clock: 'clock.advanced',
+  revoke_authorization: 'authorization.revoked',
+  restore_authorization: 'authorization.attested',
+  move_ad_to_wrong_account: 'import.manifest_committed',
+  restore_ad_account: 'import.manifest_committed',
+  extend_licence: 'license.amended',
+  terminate_contract: 'license.terminated',
+  revoke_evidence: 'evidence.revoked',
+  submit_stop_proof: 'winddown.proof_submitted',
 };
 
 const HOUR_MS = 3_600_000;
@@ -127,7 +146,31 @@ export async function applySimulatorAction(
 
       case 'move_ad_to_wrong_account':
       case 'restore_ad_account': {
-        const account = input.action === 'move_ad_to_wrong_account' ? '7999' : '7001';
+        // Restore must return the ORIGINAL account, not a hard-coded '7001'. The prior value is
+        // stashed in the audit log by the move, so the simulator is genuinely reversible rather
+        // than merely appearing to be.
+        let account: string;
+        if (input.action === 'move_ad_to_wrong_account') {
+          const [current] = await tx<{ ad_account_id: string }[]>`
+            select ad_account_id from observed_ad
+             where id = ${input.observedAdId} and tenant_id = ${tenantId}
+          `;
+          await tx`
+            insert into audit_event (tenant_id, actor, action, subject, detail)
+            values (${tenantId}, 'simulator', 'simulator.stash_ad_account', ${input.observedAdId},
+                    ${jsonbParam({ previousAdAccountId: current?.ad_account_id ?? null })}::text::jsonb)
+          `;
+          account = '7999';
+        } else {
+          const [stash] = await tx<{ detail: unknown }[]>`
+            select detail from audit_event
+             where tenant_id = ${tenantId} and action = 'simulator.stash_ad_account'
+               and subject = ${input.observedAdId}
+             order by at desc limit 1
+          `;
+          const prev = stash ? (stash.detail as { previousAdAccountId?: string }) : undefined;
+          account = prev?.previousAdAccountId ?? '7001';
+        }
         await tx`
           update observed_ad set ad_account_id = ${account}
            where id = ${input.observedAdId} and tenant_id = ${tenantId}
@@ -169,9 +212,15 @@ export async function applySimulatorAction(
 
       case 'terminate_contract': {
         const now = demoNowFrom(await currentDemoOffsetMs(tx as unknown as Sql, tenantId));
+        // Only the CURRENT version. The previous statement stamped every historical version,
+        // rewriting immutable rows and corrupting any replay of an earlier instant.
         await tx`
           update license_term_version set contract_terminated_at = ${now}
-           where license_term_id = ${input.licenseTermId}
+           where id = (
+             select id from license_term_version
+              where license_term_id = ${input.licenseTermId}
+              order by version_no desc limit 1
+           )
         `;
         note = 'Contract terminated. The platform authorization is unaffected and may still work — that is precisely the divergence to watch.';
         scopeAssetIds = await assetsForLicenceTerm(tx as unknown as Sql, tenantId, input.licenseTermId);
@@ -220,7 +269,9 @@ export async function applySimulatorAction(
     // Same transaction as the mutation — never fire-and-forget after the response.
     await enqueue(tx as unknown as Sql, {
       tenantId,
-      type: 'clock.advanced',
+      // The correct contract event, not `clock.advanced` for everything. The event type is what a
+      // reader uses to understand why coverage changed.
+      type: OUTBOX_TYPE_FOR_ACTION[input.action],
       scopeAssetIds,
       payload: { simulatorAction: input.action, note },
       evaluateAsOf: demoNow,

@@ -80,7 +80,12 @@ export interface LaunchManifestRow {
   assetUrl: string;
   creatorHandle: string;
   destinationLegalEntity: string;
-  adAccountId: string;
+  /**
+   * PLURAL. A destination can authorise several accounts, and emitting only the first handed the
+   * traffic team an incomplete rights packet — they would run in an account the manifest never
+   * mentioned. The accepted account set must survive end to end.
+   */
+  adAccountIds: readonly string[];
   authorizationMethod: string;
   observedWindowStart: string | null;
   observedWindowEnd: string | null;
@@ -93,11 +98,15 @@ export function toLaunchManifestCsv(rows: readonly LaunchManifestRow[]): string 
     'authorization_method', 'observed_window_start', 'observed_window_end', 'import_status',
   ];
   const escape = (v: string | null) => `"${(v ?? '').replaceAll('"', '""')}"`;
-  const lines = rows.map((r) =>
-    [
-      r.assetUrl, r.creatorHandle, r.destinationLegalEntity, r.adAccountId,
-      r.authorizationMethod, r.observedWindowStart, r.observedWindowEnd, r.importStatus,
-    ].map(escape).join(','),
+  // ONE ROW PER AUTHORISED ACCOUNT, so nothing is silently dropped and each line is directly
+  // actionable by whoever runs that account.
+  const lines = rows.flatMap((r) =>
+    (r.adAccountIds.length > 0 ? r.adAccountIds : ['UNASSIGNED']).map((adAccountId) =>
+      [
+        r.assetUrl, r.creatorHandle, r.destinationLegalEntity, adAccountId,
+        r.authorizationMethod, r.observedWindowStart, r.observedWindowEnd, r.importStatus,
+      ].map(escape).join(','),
+    ),
   );
   return [header.join(','), ...lines].join('\n');
 }
