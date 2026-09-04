@@ -10,6 +10,7 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { createHash } from 'node:crypto';
+import type { ClaimKey } from '@/lib/contract/attestation';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -135,9 +136,9 @@ describe('target volume', () => {
   });
 
   it('deals exist across every stage', () => {
-    const stages = new Set(Object.values(corpus.meta.dealStageByAssetId));
+    const stages: Set<string> = new Set(Object.values(corpus.meta.dealStageByAssetId));
     for (const s of ['screened', 'offered', 'accepted', 'authorized', 'imported', 'delivered', 'expired']) {
-      expect(stages.has(s as (typeof STAGES)[number])).toBe(true);
+      expect(stages.has(s)).toBe(true);
     }
   });
 
@@ -1200,7 +1201,7 @@ describe('the other two curated SEV-0 incidents', () => {
     expect(inc.severity).toBe('SEV_0');
     expect(inc.exposure_predicates).toContain('confirmed_wrong_account_redemption');
     const finding = corpus.incidentFindings.find((f) => f.incident_id === inc.id)!;
-    const payload = finding.payload as Record<string, unknown>;
+    const payload = finding.payload as { authorizedAdAccountIds: string[]; observedAdAccountId: string };
     expect(payload.authorizedAdAccountIds.includes(payload.observedAdAccountId)).toBe(false);
     expect(inc.state).toBe('resolved');
   });

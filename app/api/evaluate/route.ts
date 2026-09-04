@@ -7,6 +7,7 @@
 import { NextResponse } from 'next/server';
 import { getSql } from '@/lib/db';
 import { requireOperator, auditOperatorAction } from '@/lib/operator-guard';
+import { DEMO_TENANT_ID } from '@/lib/contract/tenant';
 import { claimJobs, runJob } from '@/lib/orchestration/evaluator';
 import { loadEvaluationInputs } from '@/lib/queries/console';
 import { systemWallClock } from '@/lib/contract/clock';
