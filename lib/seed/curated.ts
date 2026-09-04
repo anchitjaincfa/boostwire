@@ -185,7 +185,11 @@ export function buildCurated(
     });
     note({ id: v1Id, entity: 'license_term_version', label: 'Hero scenario — 30-day grant', note: 'Creator grants exactly 30 days (signature-triggered, inclusive end, America/Los_Angeles). This is the "creator declares 30 days" side of the diff.' });
 
-    const timeObligationId = addClauseAndControl({
+    // The compiled time control's own obligation id is intentionally NOT used as the incident
+    // fingerprint's obligationInstanceId below — the real engine (lib/engine/correlate.ts#
+    // scopeFor()) uses the license_term id directly for LICENSE_TERM_ENDED. Still compiled here
+    // so compiled_control/clause rows exist for the coverage graph to read.
+    addClauseAndControl({
       licenseTermId, licenseTermVersionId: v1Id, clauseNumber: '1.1',
       text: `Licensed use runs from ${windowStartBare} through ${windowEndBare}, inclusive, America/Los_Angeles time.`,
       constraint: { k: 'time', start: windowStartBare, end: windowEndBare, inclusive: true, tz: 'America/Los_Angeles' },
@@ -251,9 +255,16 @@ export function buildCurated(
       title: 'Authorization window conflict — Zara Lindqvist × Ferro Fitness',
       opened_at: iso(wrongImportAtMs), safe_through: null, runbook_deadline: iso(wrongImportAtMs + DAY_MS),
       exposure_predicates: [], suppressed_until: null, suppression_reason: null, resolved_at: iso(correctedAtMs),
+      // Matches lib/engine/correlate.ts#scopeFor(): AUTHORIZATION_WINDOW_CONFLICT governs the
+      // authorization itself, not the licensed asset or the ad.
+      governed_subject_type: 'authorization', governed_subject_id: authorizationId,
     });
     corpus.incidentFindings.push({
-      id: cid('hero.finding.conflict'), incident_id: conflictIncidentId, detector_id: 'authorization-window-diff',
+      id: cid('hero.finding.conflict'),
+      incident_id: conflictIncidentId,
+      // Real predicate name (lib/engine/coverage.ts / correlate.ts#PREDICATE_ROOT_CAUSE) —
+      // detector_id is always the coverage-edge predicate that failed, never a made-up label.
+      detector_id: 'delivery_within_authorization_window',
       summary: `Creator attests authorization.window_end = ${windowEndBare}; buyer's CSV import attests ${wrongWindowEndBare}. Values conflict — launch blocked pending resolution.`,
       payload: { claimKey: 'authorization.window_end', creatorValue: windowEndBare, buyerValue: wrongWindowEndBare },
       observed_at: iso(wrongImportAtMs),
@@ -332,9 +343,11 @@ export function buildCurated(
     const duplicateFp = fingerprint({
       fingerprintVersion: FINGERPRINT_VERSION, tenantId, rootCauseCode: 'LICENSE_TERM_ENDED',
       governedSubjectType: 'licensed_asset', governedSubjectId: assetId, obligationType: 'license_term',
-      // Scope is the LICENCE-TERM BOUNDARY (the compiled time control), never the ad ids —
-      // exactly the fingerprint tuple the task specifies for this scenario.
-      obligationInstanceId: timeObligationId, remediationScopeType: 'license_term', remediationScopeId: licenseTermId,
+      // Scope is the LICENCE-TERM BOUNDARY, never the ad ids — matches
+      // lib/engine/correlate.ts#scopeFor()'s `input.licenseTermVersion.licenseTermId` exactly
+      // (the LICENSE TERM id, not a compiled control's obligation id and not the version id), so
+      // this stays stable across a renewal (new license_term_version, same license_term_id).
+      obligationInstanceId: licenseTermId, remediationScopeType: 'license_term', remediationScopeId: licenseTermId,
     });
     const proofAtMs = daysAgo(2);
     corpus.incidents.push({
@@ -345,19 +358,25 @@ export function buildCurated(
       exposure_predicates: ['delivery_observed_after_boundary', 'buyer_reports_active_delivery'],
       suppressed_until: null, suppression_reason: null,
       resolved_at: iso(proofAtMs),
+      governed_subject_type: 'licensed_asset', governed_subject_id: assetId,
     });
+    // TWO findings, TWO DISTINCT detector ids (unique(incident_id, detector_id) forbids reusing
+    // one) — both real coverage-graph predicate names (lib/engine/coverage.ts /
+    // correlate.ts#PREDICATE_ROOT_CAUSE), not made-up labels: ad1 is the delivery-past-the-window
+    // finding, ad2 is the missing-stop-proof finding — together they are why this is SEV-0 with
+    // both exposure predicates present.
     corpus.incidentFindings.push(
-      { id: cid('hero.finding.ad1'), incident_id: duplicateIncidentId, detector_id: 'duplicate-ad-scan',
+      { id: cid('hero.finding.ad1'), incident_id: duplicateIncidentId, detector_id: 'delivery_within_licence_window',
         summary: `Ad ${digits('hero.ad1.adid', 19)} in campaign ${ad1CampaignId} is still delivering ${Math.round((detectedAtMs - windowEndMs) / DAY_MS)} days after the licence window ended (${windowEndBare}).`,
         payload: { adId: digits('hero.ad1.adid', 19), campaignId: ad1CampaignId, adAccountId: ad1AccountId }, observed_at: iso(detectedAtMs) },
-      { id: cid('hero.finding.ad2'), incident_id: duplicateIncidentId, detector_id: 'duplicate-ad-scan',
-        summary: `A SECOND ad, ${digits('hero.ad2.adid', 19)} in a different campaign (${ad2CampaignId}), is also still delivering against the same asset after the licence window ended (${windowEndBare}).`,
+      { id: cid('hero.finding.ad2'), incident_id: duplicateIncidentId, detector_id: 'consuming_ads_provably_stopped',
+        summary: `A SECOND ad, ${digits('hero.ad2.adid', 19)} in a different campaign (${ad2CampaignId}), is also still delivering against the same asset after the licence window ended (${windowEndBare}) — no stop proof on file for either ad at detection time.`,
         payload: { adId: digits('hero.ad2.adid', 19), campaignId: ad2CampaignId, adAccountId: ad1AccountId }, observed_at: iso(detectedAtMs) },
     );
     corpus.incidentEvents.push(
       { id: cid('hero.event.dup.opened'), incident_id: duplicateIncidentId, kind: 'opened', actor: 'system:evaluator', at: iso(detectedAtMs), evidence_ref: null, note: 'Boundary-triggered re-evaluation found two ads still consuming this asset after coverage expired. Pause-and-delete instruction issued.' },
     );
-    note({ id: duplicateIncidentId, entity: 'incident', label: 'Hero scenario — SEV-0 duplicate-ads incident', note: 'ONE incident (rootCauseCode LICENSE_TERM_ENDED, matching w0/tests/contract/hero-scenario.test.ts Act 3 exactly), deduped by the fingerprint tuple (rootCauseCode + governedSubjectId + the TIME control’s obligationInstanceId + license_term remediation scope — deliberately NOT the ad ids), with two findings, one per duplicate ad across two campaigns, and BOTH exposure predicates present together.' });
+    note({ id: duplicateIncidentId, entity: 'incident', label: 'Hero scenario — SEV-0 duplicate-ads incident', note: 'ONE incident (rootCauseCode LICENSE_TERM_ENDED, matching w0/tests/contract/hero-scenario.test.ts Act 3 exactly), deduped by the fingerprint tuple (rootCauseCode + governedSubjectId + the license_term id as obligationInstanceId + license_term remediation scope — deliberately NOT the ad ids), with two findings carrying genuinely distinct detector ids (delivery_within_licence_window, consuming_ads_provably_stopped), one per duplicate ad across two campaigns, and BOTH exposure predicates present together.' });
 
     // Proof of deletion closes it.
     const proofEvidenceId = cid('hero.evidence.proofdeletion');
@@ -464,19 +483,26 @@ export function buildCurated(
     const detectedAtMs = redeemedAtMs + 3 * DAY_MS;
     const resolvedAtMs = redeemedAtMs + 4 * DAY_MS;
     const incidentId = cid('sev0b.incident');
+    // Matches lib/engine/correlate.ts#scopeFor() for WRONG_ACCOUNT_REDEMPTION exactly: the
+    // governed subject is the DESTINATION (not the observed ad), the obligation is the
+    // destination's compiled advertiser-account control, and the remediation scope is the
+    // OFFENDING account — every ad inside it is a finding on this one incident, not its own.
     const fp = fingerprint({
       fingerprintVersion: FINGERPRINT_VERSION, tenantId, rootCauseCode: 'WRONG_ACCOUNT_REDEMPTION',
-      governedSubjectType: 'observed_ad', governedSubjectId: adId, obligationType: 'authorization_grant',
-      obligationInstanceId: authorizationId, remediationScopeType: 'destination_account', remediationScopeId: destination.id,
+      governedSubjectType: 'destination', governedSubjectId: destination.id, obligationType: 'compiled_control',
+      obligationInstanceId: destination.id, remediationScopeType: 'destination_account', remediationScopeId: wrongAccountId,
     });
     corpus.incidents.push({
       id: incidentId, tenant_id: tenantId, fingerprint: fp, root_cause_code: 'WRONG_ACCOUNT_REDEMPTION', severity: 'SEV_0',
       state: 'resolved', owner_id: opsLeadId, title: 'Spark code redeemed into an unauthorized ad account — Marisol Fenwick × Solene Home',
       opened_at: iso(detectedAtMs), safe_through: null, runbook_deadline: iso(detectedAtMs + DAY_MS),
       exposure_predicates: ['confirmed_wrong_account_redemption'], suppressed_until: null, suppression_reason: null, resolved_at: iso(resolvedAtMs),
+      governed_subject_type: 'destination', governed_subject_id: destination.id,
     });
     corpus.incidentFindings.push({
-      id: cid('sev0b.finding'), incident_id: incidentId, detector_id: 'destination-account-match',
+      id: cid('sev0b.finding'), incident_id: incidentId,
+      // Real predicate name (lib/engine/coverage.ts / correlate.ts#PREDICATE_ROOT_CAUSE).
+      detector_id: 'ad_runs_in_named_account',
       summary: `Observed ad account ${wrongAccountId} is not among the destination's authorized accounts (${destination.ad_account_ids.join(', ')}).`,
       payload: { observedAdAccountId: wrongAccountId, authorizedAdAccountIds: destination.ad_account_ids }, observed_at: iso(detectedAtMs),
     });
@@ -577,9 +603,15 @@ export function buildCurated(
       state: 'assigned', owner_id: opsLeadId, title: 'Platform-revoked authorization still delivering — Dmitri Okonkwo-Hale × Cadence Devices',
       opened_at: iso(detectedAtMs), safe_through: iso(revokedAtMs), runbook_deadline: iso(detectedAtMs + DAY_MS),
       exposure_predicates: ['buyer_reports_active_delivery'], suppressed_until: null, suppression_reason: null, resolved_at: null,
+      governed_subject_type: 'authorization', governed_subject_id: authorizationId,
     });
     corpus.incidentFindings.push({
-      id: cid('sev0c.finding'), incident_id: incidentId, detector_id: 'revocation-vs-delivery',
+      id: cid('sev0c.finding'), incident_id: incidentId,
+      // Per w0/tests/contract/hero-scenario.test.ts ("platform revocation vs contractual
+      // termination are distinct"), a platform revocation surfaces as the SAME
+      // delivery_within_authorization_window edge carrying reasonCode 'platform_revoked' — there
+      // is no separate "revocation" predicate.
+      detector_id: 'delivery_within_authorization_window',
       summary: `Creator revoked the platform authorization on ${bare(revokedAtMs)}; the buyer's own fresh attestation on ${bare(buyerObservedAtMs)} confirms the ad is still delivering.`,
       payload: { revokedAt: iso(revokedAtMs), buyerObservedAt: iso(buyerObservedAtMs) }, observed_at: iso(detectedAtMs),
     });
@@ -722,19 +754,22 @@ export function buildCurated(
       created_at: iso(renewalSignedMs),
     });
     const gapIncidentId = cid('midnight.incident.renewalgap');
+    // obligationInstanceId is the LICENSE TERM id (not the version id) — matches
+    // lib/engine/correlate.ts#scopeFor()'s RENEWAL_GAP case exactly.
     const gapFp = fingerprint({
       fingerprintVersion: FINGERPRINT_VERSION, tenantId, rootCauseCode: 'RENEWAL_GAP',
       governedSubjectType: 'licensed_asset', governedSubjectId: assetId, obligationType: 'license_term',
-      obligationInstanceId: v1Id, remediationScopeType: 'license_term', remediationScopeId: licenseTermId,
+      obligationInstanceId: licenseTermId, remediationScopeType: 'license_term', remediationScopeId: licenseTermId,
     });
     corpus.incidents.push({
       id: gapIncidentId, tenant_id: tenantId, fingerprint: gapFp, root_cause_code: 'RENEWAL_GAP', severity: 'SEV_2',
       state: 'resolved', owner_id: opsLeadId, title: 'Renewal gap — Owen Castellane × Verdant Foods',
       opened_at: iso(gapStartMs - DAY_MS), safe_through: iso(gapStartMs), runbook_deadline: iso(gapStartMs + DAY_MS),
       exposure_predicates: [], suppressed_until: null, suppression_reason: null, resolved_at: iso(renewalSignedMs),
+      governed_subject_type: 'licensed_asset', governed_subject_id: assetId,
     });
     corpus.incidentFindings.push({
-      id: cid('midnight.finding.renewalgap'), incident_id: gapIncidentId, detector_id: 'renewal-boundary-check',
+      id: cid('midnight.finding.renewalgap'), incident_id: gapIncidentId, detector_id: 'renewal_gap_check',
       summary: `Coverage ended ${windowEndBare} with no renewal on file; ad was correctly paused at the boundary. Renewed ${v2StartBare} after a ${Math.round((renewalSignedMs - gapStartMs) / DAY_MS)}-day gap.`,
       payload: { gapDays: Math.round((renewalSignedMs - gapStartMs) / DAY_MS) }, observed_at: iso(gapStartMs - DAY_MS),
     });

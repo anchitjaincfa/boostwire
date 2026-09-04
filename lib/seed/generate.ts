@@ -81,6 +81,9 @@ function demoToken(label: string): string {
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
+/** Matches lib/auth.ts#INVITE_TTL_MS. See the walkthroughMagicLinks comment for why this is
+ * wall-clock (Date.now()), never derived from demoNow. */
+const MAGIC_LINK_PLACEHOLDER_TTL_MS = 30 * 60 * 1000;
 
 const iso = (ms: number): string => new Date(Math.round(ms)).toISOString();
 
@@ -697,6 +700,10 @@ function backgroundIncidents(params: {
         suppressed_until: null,
         suppression_reason: null,
         resolved_at: resolved ? iso(input.resolvedAtMs!) : null,
+        // Same value fed into the fingerprint above — see IncidentRow's own doc comment for why
+        // this must match lib/engine/correlate.ts#scopeFor() exactly.
+        governed_subject_type: input.governedSubjectType,
+        governed_subject_id: input.assetId,
       });
       events.push({
         id: uuidFrom(idRng), incident_id: incidentId, kind: 'opened', actor: 'system:evaluator',
@@ -888,11 +895,10 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
   // =============================================================================================
   const workflowIdRng = forkRng(seed, 'workflow:ids');
 
-  // --- Creator portal identities: one app_user per creator, id === creator.id ------------------
-  const creatorAppUsers: AppUserRow[] = creators.map((c) => ({
-    id: c.id, tenant_id: tenantId, email: c.email, display_name: c.display_name,
-    role: 'creator', password_hash: null, created_at: c.created_at,
-  }));
+  // NOTE: creator-role app_users (one per creator, id === creator.id) are built further down,
+  // from `mergedCreators` (background + curated) — NOT here from the background-only `creators`
+  // array. The hero creator (Zara) only exists in `curated.creators`; building this list too
+  // early left her magic link pointing at a creator with no app_user at all.
 
   // --- Buyer portal identities + destination membership -----------------------------------------
   const buyerAppUsers: AppUserRow[] = [];
@@ -1027,9 +1033,13 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
     if (hasGap) {
       const runbookDeadlineMs = v1EndMs + DAY_MS;
       const fp = fingerprint({
+        // obligationInstanceId is the LICENSE TERM id (not the version id) — matches
+        // lib/engine/correlate.ts#scopeFor()'s `input.licenseTermVersion.licenseTermId` exactly,
+        // so a renewal (new license_term_version, same license_term) does not spawn a new
+        // incident scope for an already-open gap.
         fingerprintVersion: FINGERPRINT_VERSION, tenantId, rootCauseCode: 'RENEWAL_GAP',
         governedSubjectType: 'licensed_asset', governedSubjectId: assetId, obligationType: 'license_term',
-        obligationInstanceId: v1.id, remediationScopeType: 'license_term', remediationScopeId: v1.license_term_id,
+        obligationInstanceId: v1.license_term_id, remediationScopeType: 'license_term', remediationScopeId: v1.license_term_id,
       });
       const incidentId = uuidFrom(forkRng(seed, `renewal:${assetId}:incident`));
       const asset = assetsById.get(assetId)!;
@@ -1038,6 +1048,7 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
         state: 'resolved', owner_id: pick(rng, operatorIds), title: `Renewal gap — ${asset.creator.handle}`,
         opened_at: iso(v1EndMs - DAY_MS), safe_through: iso(v1EndMs), runbook_deadline: iso(runbookDeadlineMs),
         exposure_predicates: [], suppressed_until: null, suppression_reason: null, resolved_at: iso(renewalSignedMs),
+        governed_subject_type: 'licensed_asset', governed_subject_id: assetId,
       });
       incidentEventsGap.push(
         { id: uuidFrom(forkRng(seed, `renewal:${assetId}:ev1`)), incident_id: incidentId, kind: 'opened', actor: 'system:evaluator', at: iso(v1EndMs - DAY_MS), evidence_ref: null, note: 'Coverage boundary approaching with no renewal on file.' },
@@ -1057,6 +1068,15 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
   const mergedLicensedAssets = [...licensedAssets, ...curated.licensedAssets];
   const mergedLicenseTerms = [...licenseTerms, ...curated.licenseTerms];
   const mergedDestinations = [...destinations, ...curated.destinations];
+
+  // --- Creator portal identities: one app_user per creator, id === creator.id ------------------
+  // Built from the MERGED set (background + curated) — the hero creator (Zara) and every other
+  // curated creator only exist in `curated.creators`; the hero magic link references her by
+  // creator.id, so she needs an app_user with that same id or the walkthrough is dead on arrival.
+  const creatorAppUsers: AppUserRow[] = mergedCreators.map((c) => ({
+    id: c.id, tenant_id: tenantId, email: c.email, display_name: c.display_name,
+    role: 'creator', password_hash: null, created_at: c.created_at,
+  }));
 
   // =============================================================================================
   // Walkthrough portal artifacts: the hero creator's offer, a magic link for it, a magic link
@@ -1099,12 +1119,20 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
       state: 'accepted', expires_at: null, created_at: heroLicenseTerm.created_at,
     });
 
-    // Magic link the walkthrough opens as the creator — deterministic token, unconsumed, expires
-    // well in the future so a reset never finds it already gone.
+    // Magic link the walkthrough opens as the creator — deterministic token, unconsumed.
+    //
+    // expires_at is WALL-CLOCK (`Date.now()`), deliberately NOT derived from `demoNow`: advancing
+    // the demo clock in the time-travel simulator must never expire an auth token (same rule as
+    // lib/auth.ts#INVITE_TTL_MS). `insert.ts` re-resolves this to a fresh wall-clock instant
+    // immediately before the actual insert regardless — this value is only a placeholder so
+    // `generate()`'s return type is satisfied when the corpus is inspected without ever being
+    // inserted (e.g. the invariant tests). Because it reads the real clock, this is the one field
+    // in the whole corpus that is NOT part of the (demoNow, seed) -> byte-identical guarantee.
     walkthroughMagicLinks.push({
       id: uuidFrom(walkthroughIdRng), tenant_id: tenantId, user_id: heroCreator.id,
       token_hash: sha256(heroCreatorMagicLinkToken), purpose: 'creator_offer',
-      consumed_at: null, expires_at: iso(demoNowMs + 30 * DAY_MS), created_at: iso(demoNowMs - HOUR_MS),
+      consumed_at: null, expires_at: new Date(Date.now() + MAGIC_LINK_PLACEHOLDER_TTL_MS).toISOString(),
+      created_at: iso(demoNowMs - HOUR_MS),
     });
   }
 
@@ -1112,7 +1140,8 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
     walkthroughMagicLinks.push({
       id: uuidFrom(walkthroughIdRng), tenant_id: tenantId, user_id: ferroBuyerId,
       token_hash: sha256(heroBuyerHandoffMagicLinkToken), purpose: 'buyer_handoff',
-      consumed_at: null, expires_at: iso(demoNowMs + 30 * DAY_MS), created_at: iso(demoNowMs - HOUR_MS),
+      consumed_at: null, expires_at: new Date(Date.now() + MAGIC_LINK_PLACEHOLDER_TTL_MS).toISOString(),
+      created_at: iso(demoNowMs - HOUR_MS),
     });
   }
 

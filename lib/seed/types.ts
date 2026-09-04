@@ -250,6 +250,19 @@ export interface IncidentRow {
   suppressed_until: string | null;
   suppression_reason: string | null;
   resolved_at: string | null;
+  /**
+   * Added by db/migrations/0005_incident_scope.sql. MUST use the same value the engine's own
+   * `scopeFor()` (lib/engine/correlate.ts) would compute for this root cause — the handoff
+   * surface's credential blocker looks incidents up by (governed_subject_type,
+   * governed_subject_id), and a mismatch here means an open SEV-0 silently fails to block a
+   * reveal. See GOVERNED_SUBJECT_BY_ROOT_CAUSE in generate.ts for the exact mapping:
+   *   licence-expiry / stop-proof / renewal-gap -> ('licensed_asset', licensedAssetId)
+   *   authorization conflict / revoked / broader-than-licence -> ('authorization', authorizationId)
+   *   wrong-account redemption / destination mismatch -> ('destination', destinationId)
+   *   asset-lineage / edit-scope -> ('creative_version', creativeVersionId)
+   */
+  governed_subject_type: string;
+  governed_subject_id: string;
 }
 
 export interface IncidentFindingRow {

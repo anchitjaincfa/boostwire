@@ -38,11 +38,24 @@ beforeAll(() => {
 // Determinism
 // ---------------------------------------------------------------------------
 
+/**
+ * `magicLinks[].expires_at` is the ONE field in the whole corpus deliberately NOT a pure function
+ * of (demoNow, seed) — it reads the real wall clock (see generate.ts's walkthroughMagicLinks
+ * comment and insert.ts, which re-resolves it again at insert time) precisely so that advancing
+ * the demo clock can never expire an auth token. Byte-identical comparisons mask it out.
+ */
+function withoutWallClockFields(corpus: SeedCorpus): unknown {
+  return {
+    ...corpus,
+    magicLinks: corpus.magicLinks.map((m) => ({ ...m, expires_at: 'MASKED' })),
+  };
+}
+
 describe('determinism', () => {
   it('the same (demoNow, seed) produces byte-identical output', () => {
     const a = generate(DEMO_NOW, SEED);
     const b = generate(DEMO_NOW, SEED);
-    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+    expect(JSON.stringify(withoutWallClockFields(a))).toBe(JSON.stringify(withoutWallClockFields(b)));
   });
 
   it('calling generate() twice in a row does not leak state between calls', () => {
@@ -717,11 +730,47 @@ describe('portal identity + workflow', () => {
     expect(creatorLinkHash).not.toBe(corpus.meta.demoTokens.heroCreatorOfferMagicLink);
   });
 
+  it('every user_id referenced by a magic_link has a matching app_user — including curated creators', () => {
+    // Regression guard: creator-role app_users were once built ONLY from the background creator
+    // pool, so the hero magic link (which points at the curated creator Zara) referenced a user
+    // id with no app_user row at all — the hero walkthrough was dead on arrival.
+    const appUserIds = new Set(corpus.appUsers.map((u) => u.id));
+    expect(corpus.magicLinks.length).toBeGreaterThan(0);
+    for (const m of corpus.magicLinks) {
+      expect(appUserIds.has(m.user_id)).toBe(true);
+    }
+    // Specifically: the hero creator (curated, not background) must have an app_user.
+    const heroCreator = corpus.creators.find((c) => c.handle === 'zara.lindqvist')!;
+    expect(heroCreator).toBeTruthy();
+    expect(appUserIds.has(heroCreator.id)).toBe(true);
+    const heroCreatorLink = corpus.magicLinks.find((m) => m.purpose === 'creator_offer')!;
+    expect(heroCreatorLink.user_id).toBe(heroCreator.id);
+  });
+
   it('no seeded magic_link is already consumed or already expired', () => {
-    const nowMs = Date.parse(DEMO_NOW);
+    // expires_at is WALL-clock (see generate.ts's walkthroughMagicLinks comment) — compared
+    // against real Date.now(), never against DEMO_NOW, which can be arbitrarily far from wall
+    // time once the time-travel simulator has moved it.
+    const wallNowMs = Date.now();
     for (const m of corpus.magicLinks) {
       expect(m.consumed_at).toBeNull();
-      expect(Date.parse(m.expires_at)).toBeGreaterThan(nowMs);
+      expect(Date.parse(m.expires_at)).toBeGreaterThan(wallNowMs);
+    }
+  });
+
+  it("magic_link expiry is wall-clock, not derived from demoNow", () => {
+    // Regression guard: generate() with a demoNow far in the future or the past must still
+    // produce a magic_link that expires within a short wall-clock window from right now — never
+    // years away (demoNow-derived) and never already expired (demoNow-in-the-past-derived).
+    const future = generate('2030-01-01T00:00:00.000Z', SEED);
+    const past = generate('2020-01-01T00:00:00.000Z', SEED);
+    const oneDayMs = 24 * 60 * 60 * 1000;
+    for (const c of [future, past]) {
+      for (const m of c.magicLinks) {
+        const untilExpiry = Date.parse(m.expires_at) - Date.now();
+        expect(untilExpiry).toBeGreaterThan(0);
+        expect(untilExpiry).toBeLessThan(oneDayMs);
+      }
     }
   });
 
@@ -765,6 +814,116 @@ describe('portal identity + workflow', () => {
     expect(items.length).toBeLessThanOrEqual(5); // "one page, five ads"
     const sha256Hex = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
     expect(shortlist.token_hash).toBe(sha256Hex(corpus.meta.demoTokens.heroShortlistToken));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Incident scope + finding uniqueness — the two remaining Postgres-load blockers.
+// ---------------------------------------------------------------------------
+
+describe('incident governed-subject scope (db/migrations/0005_incident_scope.sql)', () => {
+  const GOVERNED_SUBJECT_BY_ROOT_CAUSE: Record<string, string> = {
+    LICENSE_TERM_ENDED: 'licensed_asset',
+    LICENSE_NOT_YET_STARTED: 'licensed_asset',
+    LICENSE_TERMINATED: 'licensed_asset',
+    STOP_PROOF_MISSING: 'licensed_asset',
+    RENEWAL_GAP: 'licensed_asset',
+    AUTHORIZATION_WINDOW_CONFLICT: 'authorization',
+    AUTHORIZATION_REVOKED: 'authorization',
+    EVIDENCE_STALE_FOR_ACTIVE_FLIGHT: 'authorization',
+    WRONG_ACCOUNT_REDEMPTION: 'destination',
+    DESTINATION_MISMATCH: 'destination',
+    ASSET_LINEAGE_MISMATCH: 'creative_version',
+    EDIT_OUTSIDE_SCOPE: 'creative_version',
+  };
+
+  it('every seeded incident has both governed_subject_type and governed_subject_id set', () => {
+    expect(corpus.incidents.length).toBeGreaterThan(0);
+    for (const inc of corpus.incidents) {
+      expect(inc.governed_subject_type).toBeTruthy();
+      expect(inc.governed_subject_id).toBeTruthy();
+    }
+  });
+
+  it('governed_subject_type matches lib/engine/correlate.ts#scopeFor() for every root cause this corpus actually uses', () => {
+    for (const inc of corpus.incidents) {
+      const expected = GOVERNED_SUBJECT_BY_ROOT_CAUSE[inc.root_cause_code];
+      if (!expected) continue; // a root cause outside this seed corpus's coverage — not asserted here
+      expect(inc.governed_subject_type).toBe(expected);
+    }
+  });
+
+  it('licence-expiry / stop-proof / renewal-gap incidents govern the licensed_asset, using its real id', () => {
+    const assetIds = new Set(corpus.licensedAssets.map((a) => a.id));
+    const relevant = corpus.incidents.filter((i) =>
+      ['LICENSE_TERM_ENDED', 'RENEWAL_GAP'].includes(i.root_cause_code),
+    );
+    expect(relevant.length).toBeGreaterThan(0);
+    for (const inc of relevant) {
+      expect(inc.governed_subject_type).toBe('licensed_asset');
+      expect(assetIds.has(inc.governed_subject_id)).toBe(true);
+    }
+  });
+
+  it('authorization conflict/revoked incidents govern the authorization, using its real id', () => {
+    const authIds = new Set(corpus.authorizationGrants.map((a) => a.id));
+    const relevant = corpus.incidents.filter((i) =>
+      ['AUTHORIZATION_WINDOW_CONFLICT', 'AUTHORIZATION_REVOKED'].includes(i.root_cause_code),
+    );
+    expect(relevant.length).toBeGreaterThan(0);
+    for (const inc of relevant) {
+      expect(inc.governed_subject_type).toBe('authorization');
+      expect(authIds.has(inc.governed_subject_id)).toBe(true);
+    }
+  });
+
+  it('wrong-account redemption incidents govern the destination, using its real id', () => {
+    const destIds = new Set(corpus.destinations.map((d) => d.id));
+    const relevant = corpus.incidents.filter((i) => i.root_cause_code === 'WRONG_ACCOUNT_REDEMPTION');
+    expect(relevant.length).toBeGreaterThan(0);
+    for (const inc of relevant) {
+      expect(inc.governed_subject_type).toBe('destination');
+      expect(destIds.has(inc.governed_subject_id)).toBe(true);
+    }
+  });
+
+  it('the handoff credential blocker can actually find the hero SEV-0 by (governed_subject_type, governed_subject_id)', () => {
+    // Simulates lib/handoff-data.ts#loadBlockingIncidentSeverities' lookup shape — proves an open
+    // SEV-0 is discoverable by licensed_asset id, not just by a payload substring match.
+    const heroAsset = corpus.licensedAssets.find((a) => a.platform_url.includes('zara.lindqvist'))!;
+    const found = corpus.incidents.filter(
+      (i) => i.governed_subject_type === 'licensed_asset' && i.governed_subject_id === heroAsset.id,
+    );
+    expect(found.length).toBeGreaterThan(0);
+  });
+});
+
+describe('incident_finding detector_id uniqueness (unique(incident_id, detector_id))', () => {
+  it('no incident has two findings sharing the same detector_id', () => {
+    const byIncident = groupBy(corpus.incidentFindings, (f) => f.incident_id);
+    expect(byIncident.size).toBeGreaterThan(0);
+    for (const [incidentId, findings] of byIncident) {
+      const detectorIds = findings.map((f) => f.detector_id);
+      expect(new Set(detectorIds).size, `incident ${incidentId} has duplicate detector_ids: ${detectorIds.join(', ')}`).toBe(detectorIds.length);
+    }
+  });
+
+  it("the hero's two duplicate-ad findings use genuinely distinct, real engine predicate names", () => {
+    const dup = corpus.incidents.find((i) => i.root_cause_code === 'LICENSE_TERM_ENDED')!;
+    const findings = corpus.incidentFindings.filter((f) => f.incident_id === dup.id);
+    expect(findings.length).toBe(2);
+    const detectorIds = findings.map((f) => f.detector_id).sort();
+    expect(detectorIds).toEqual(['consuming_ads_provably_stopped', 'delivery_within_licence_window']);
+  });
+
+  it('detector_id values are identifier-shaped, not free-text sentences', () => {
+    // Two real conventions coexist by design: coverage-graph predicates from lib/engine/
+    // coverage.ts (snake_case, e.g. delivery_within_licence_window) and this seed's own
+    // content-screening detectors (kebab-case, e.g. content-scan-health-claims) — both are
+    // identifiers, neither is a sentence.
+    for (const f of corpus.incidentFindings) {
+      expect(f.detector_id).toMatch(/^[a-z][a-z0-9_-]*$/);
+    }
   });
 });
 
