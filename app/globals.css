@@ -65,9 +65,11 @@
   --evidence-stale-fg: #7a5209;
   --evidence-stale-border: #f2dca4;
 
-  /* Elevation & radius (raw values; mapped to Tailwind-facing --radius-*/--shadow-*
-     names inside @theme below — kept as distinct custom properties so the
-     @theme mapping isn't a self-reference). */
+  /* Elevation and radius, raw values. These are mapped onto the Tailwind-facing
+     radius and shadow theme names inside @theme below, and are kept as separate
+     custom properties so that the @theme mapping is not a self-reference.
+     NOTE: do not write a star-slash sequence inside a CSS comment — it closes
+     the comment early and the rest of the block is parsed as a broken value. */
   --radius-card-raw: 14px;
   --radius-control-raw: 8px;
   --shadow-card-raw: 0 1px 2px rgba(16, 21, 28, 0.04), 0 1px 1px rgba(16, 21, 28, 0.03);
