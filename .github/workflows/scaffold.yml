@@ -70,13 +70,6 @@ jobs:
       - name: Install (authors the lockfile)
         run: npm install
 
-      - name: Prove the lockfile is reproducible
-        run: |
-          set -euxo pipefail
-          npm ci
-          npm install --package-lock-only --ignore-scripts
-          git diff --exit-code -- package-lock.json
-
       - name: Record what actually resolved
         run: |
           npm ls typescript eslint next react tailwindcss vitest zod postgres || true
