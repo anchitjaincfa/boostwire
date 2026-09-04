@@ -128,6 +128,21 @@ async function ensureTenant(tx: AnySql, tenantId: string, slug: string): Promise
 }
 
 export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
+  // Fail LEGIBLY. `app_user` has unique (tenant_id, email); hitting it surfaces as an opaque
+  // Postgres constraint violation that says nothing about WHICH identities collided.
+  const seenEmails = new Map<string, string>();
+  for (const u of corpus.appUsers) {
+    const prior = seenEmails.get(u.email);
+    if (prior) {
+      throw new Error(
+        `duplicate app_user email in the generated corpus: "${u.email}" is used by both ` +
+          `"${prior}" and "${u.display_name}". Portal identities must be unique even where ` +
+          `contact addresses are deliberately shared.`,
+      );
+    }
+    seenEmails.set(u.email, u.display_name);
+  }
+
   const sql = getSql();
 
   await sql.begin(async (tx) => {

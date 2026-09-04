@@ -1181,7 +1181,10 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
   // account is keyed on the creator's own handle while `creator.email` keeps the real address.
   const creatorAppUsers: AppUserRow[] = mergedCreators.map((c) => ({
     id: c.id, tenant_id: tenantId,
-    email: `${c.handle}@creators.boostwire.example`,
+    // Keyed on the creator ID, which is unique BY CONSTRUCTION. The handle is not a safe key
+    // here: the corpus deliberately contains near-duplicate identities and a handle change, so
+    // two personas can share one. The id makes collisions impossible rather than unlikely.
+    email: `${c.handle}-${c.id.slice(0, 8)}@creators.boostwire.example`,
     display_name: c.display_name,
     role: 'creator', password_hash: null, created_at: c.created_at,
   }));
