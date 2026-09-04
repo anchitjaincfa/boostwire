@@ -54,6 +54,8 @@ export interface CreatorRow {
   timezone: string;
   category: string | null;
   is_minor: boolean;
+  /** Added by db/migrations/0004_creator_email.sql. Backs the creator-portal login identity. */
+  email: string;
   created_at: string;
 }
 
@@ -280,6 +282,119 @@ export interface WinddownTaskRow {
   closed_at: string | null;
 }
 
+// ---------------------------------------------------------------------------
+// Portal identity, workflow, and public-surface tables (db/migrations/0002_workflow.sql).
+// ---------------------------------------------------------------------------
+
+export type MagicLinkPurpose = 'creator_offer' | 'buyer_handoff' | 'login';
+
+export interface MagicLinkRow {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  /** sha256 hex of the plaintext token — see lib/auth.ts#hashToken. Never store the plaintext. */
+  token_hash: string;
+  purpose: MagicLinkPurpose;
+  consumed_at: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface DestinationMemberRow {
+  destination_id: string;
+  user_id: string;
+  added_at: string;
+}
+
+export type HandoffState = 'issued' | 'revealed' | 'awaiting_verification' | 'import_verified' | 'revoked';
+
+export interface HandoffRow {
+  id: string;
+  tenant_id: string;
+  license_term_id: string;
+  destination_id: string;
+  state: HandoffState;
+  import_verified_at: string | null;
+  import_evidence_id: string | null;
+  created_at: string;
+}
+
+export type BriefObjective = 'awareness' | 'traffic' | 'conversions' | 'app_installs' | 'retention';
+export type BriefStatus = 'draft' | 'active' | 'paused' | 'closed';
+
+export interface BriefRow {
+  id: string;
+  tenant_id: string;
+  brand_id: string;
+  destination_id: string | null;
+  name: string;
+  product_sku: string | null;
+  objective: BriefObjective;
+  kpi: string | null;
+  target_geos: string[];
+  budget_usd: number | null;
+  flight_start: string | null;
+  flight_end: string | null;
+  landing_url: string | null;
+  cta: string | null;
+  permitted_claims: string[];
+  forbidden_themes: string[];
+  competitor_terms: string[];
+  target_cpa_usd: number | null;
+  status: BriefStatus;
+  created_at: string;
+}
+
+export type SourcedPostStage = 'sourced' | 'screening' | 'offered' | 'accepted' | 'rejected' | 'abandoned' | 'licensed' | 'expired';
+
+export interface SourcedPostRow {
+  id: string;
+  tenant_id: string;
+  brief_id: string;
+  licensed_asset_id: string;
+  priority_points: number;
+  component_scores: Record<string, unknown>;
+  stage: SourcedPostStage;
+  sourced_at: string;
+}
+
+export type OfferState = 'draft' | 'sent' | 'countered' | 'accepted' | 'declined' | 'expired' | 'withdrawn';
+export type OfferExclusivity = 'none' | 'category' | 'total';
+/** offer.duration_days is DB-CHECK-constrained to exactly this set — never an arbitrary integer. */
+export const OFFER_DURATION_DAYS = [7, 30, 60, 365] as const;
+export type OfferDurationDays = (typeof OFFER_DURATION_DAYS)[number];
+
+export interface OfferRow {
+  id: string;
+  tenant_id: string;
+  sourced_post_id: string;
+  creator_id: string;
+  creator_ask_usd: number | null;
+  brand_price_usd: number | null;
+  duration_days: OfferDurationDays;
+  exclusivity: OfferExclusivity;
+  state: OfferState;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface ShortlistRow {
+  id: string;
+  tenant_id: string;
+  brief_id: string;
+  token_hash: string;
+  title: string;
+  note: string | null;
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface ShortlistItemRow {
+  shortlist_id: string;
+  sourced_post_id: string;
+  position: number;
+}
+
 /** One full seed corpus, plus generator-only bookkeeping (never persisted) used by the tests. */
 export interface SeedCorpus {
   tenant: TenantRef;
@@ -304,6 +419,14 @@ export interface SeedCorpus {
   incidentFindings: IncidentFindingRow[];
   incidentEvents: IncidentEventRow[];
   winddownTasks: WinddownTaskRow[];
+  magicLinks: MagicLinkRow[];
+  destinationMembers: DestinationMemberRow[];
+  handoffs: HandoffRow[];
+  briefs: BriefRow[];
+  sourcedPosts: SourcedPostRow[];
+  offers: OfferRow[];
+  shortlists: ShortlistRow[];
+  shortlistItems: ShortlistItemRow[];
   /** Not a DB table — generator bookkeeping consumed by tests/seed/invariants.test.ts. */
   meta: {
     demoNow: string;
@@ -319,6 +442,16 @@ export interface SeedCorpus {
     };
     /** licensedAssetId -> deal stage reached, for funnel/taper assertions. */
     dealStageByAssetId: Record<string, DealStage>;
+    /**
+     * PLAINTEXT demo tokens for the walkthrough — the corresponding magic_link/shortlist rows
+     * store only the sha256 hash (lib/auth.ts#hashToken). Deterministic so a reset reproduces
+     * the same links. Never derive these from anything other than deterministic labels.
+     */
+    demoTokens: {
+      heroCreatorOfferMagicLink: string; // -> /c/<token>
+      heroBuyerHandoffMagicLink: string; // -> resolves to a session, then /h/<handoffId>
+      heroShortlistToken: string; // -> /s/<token>
+    };
   };
 }
 

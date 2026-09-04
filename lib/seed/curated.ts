@@ -95,6 +95,14 @@ export function buildCurated(
     incidentFindings: [],
     incidentEvents: [],
     winddownTasks: [],
+    magicLinks: [],
+    destinationMembers: [],
+    handoffs: [],
+    briefs: [],
+    sourcedPosts: [],
+    offers: [],
+    shortlists: [],
+    shortlistItems: [],
     dealStageByAssetId: {},
     deliveredCount: 0,
     manifest: [],
@@ -143,7 +151,8 @@ export function buildCurated(
     corpus.creators.push({
       id: creatorId, tenant_id: tenantId, handle: 'zara.lindqvist', display_name: 'Zara Lindqvist',
       followers: 88_000, baseline_er: 0.041, locale: 'en-US', timezone: 'America/Los_Angeles',
-      category: 'fitness', is_minor: false, created_at: iso(daysAgo(300)),
+      category: 'fitness', is_minor: false, email: 'zara.lindqvist@creatormail.example',
+      created_at: iso(daysAgo(300)),
     });
     note({ id: creatorId, entity: 'creator', label: 'Hero scenario — Zara Lindqvist', note: 'Hand-authored creator for the hero scenario: a 30-day licence whose authorization window is under-observed by the buyer, driving the whole story.' });
 
@@ -314,8 +323,14 @@ export function buildCurated(
 
     const detectedAtMs = windowEndMs + 2 * DAY_MS;
     const duplicateIncidentId = cid('hero.incident.duplicateads');
+    // ROOT CAUSE: the real engine (w0/tests/contract/hero-scenario.test.ts, Act 3) emits
+    // `LICENSE_TERM_ENDED` for this exact scenario — NOT a dedicated "duplicate ads" root cause.
+    // The "duplicate ads" part of the story is that TWO observed ads independently correlate to
+    // the SAME fingerprint (dedup on the licence-term boundary, not the ad ids) and both exposure
+    // predicates fire together: rights are invalid (delivery after the boundary) AND the buyer's
+    // own attestation still reports active delivery.
     const duplicateFp = fingerprint({
-      fingerprintVersion: FINGERPRINT_VERSION, tenantId, rootCauseCode: 'DUPLICATE_ADS_CONSUMING_ASSET',
+      fingerprintVersion: FINGERPRINT_VERSION, tenantId, rootCauseCode: 'LICENSE_TERM_ENDED',
       governedSubjectType: 'licensed_asset', governedSubjectId: assetId, obligationType: 'license_term',
       // Scope is the LICENCE-TERM BOUNDARY (the compiled time control), never the ad ids —
       // exactly the fingerprint tuple the task specifies for this scenario.
@@ -323,11 +338,12 @@ export function buildCurated(
     });
     const proofAtMs = daysAgo(2);
     corpus.incidents.push({
-      id: duplicateIncidentId, tenant_id: tenantId, fingerprint: duplicateFp, root_cause_code: 'DUPLICATE_ADS_CONSUMING_ASSET',
+      id: duplicateIncidentId, tenant_id: tenantId, fingerprint: duplicateFp, root_cause_code: 'LICENSE_TERM_ENDED',
       severity: 'SEV_0', state: 'resolved', owner_id: opsLeadId,
       title: 'Two ads still consuming an expired asset — Zara Lindqvist × Ferro Fitness',
       opened_at: iso(detectedAtMs), safe_through: iso(windowEndMs), runbook_deadline: iso(detectedAtMs + DAY_MS),
-      exposure_predicates: ['delivery_observed_after_boundary'], suppressed_until: null, suppression_reason: null,
+      exposure_predicates: ['delivery_observed_after_boundary', 'buyer_reports_active_delivery'],
+      suppressed_until: null, suppression_reason: null,
       resolved_at: iso(proofAtMs),
     });
     corpus.incidentFindings.push(
@@ -341,7 +357,7 @@ export function buildCurated(
     corpus.incidentEvents.push(
       { id: cid('hero.event.dup.opened'), incident_id: duplicateIncidentId, kind: 'opened', actor: 'system:evaluator', at: iso(detectedAtMs), evidence_ref: null, note: 'Boundary-triggered re-evaluation found two ads still consuming this asset after coverage expired. Pause-and-delete instruction issued.' },
     );
-    note({ id: duplicateIncidentId, entity: 'incident', label: 'Hero scenario — SEV-0 duplicate-ads incident', note: 'ONE incident, deduped by the fingerprint tuple (rootCauseCode + governedSubjectId + the TIME control’s obligationInstanceId + license_term remediation scope — deliberately NOT the ad ids), with two findings, one per duplicate ad across two campaigns.' });
+    note({ id: duplicateIncidentId, entity: 'incident', label: 'Hero scenario — SEV-0 duplicate-ads incident', note: 'ONE incident (rootCauseCode LICENSE_TERM_ENDED, matching w0/tests/contract/hero-scenario.test.ts Act 3 exactly), deduped by the fingerprint tuple (rootCauseCode + governedSubjectId + the TIME control’s obligationInstanceId + license_term remediation scope — deliberately NOT the ad ids), with two findings, one per duplicate ad across two campaigns, and BOTH exposure predicates present together.' });
 
     // Proof of deletion closes it.
     const proofEvidenceId = cid('hero.evidence.proofdeletion');
@@ -378,7 +394,8 @@ export function buildCurated(
     corpus.creators.push({
       id: creatorId, tenant_id: tenantId, handle: 'marisol.fenwick', display_name: 'Marisol Fenwick',
       followers: 45_000, baseline_er: 0.052, locale: 'en-US', timezone: 'America/Chicago',
-      category: 'home', is_minor: false, created_at: iso(daysAgo(260)),
+      category: 'home', is_minor: false, email: 'marisol.fenwick@creatormail.example',
+      created_at: iso(daysAgo(260)),
     });
     const assetId = cid('sev0b.asset');
     const postedAtMs = daysAgo(50);
@@ -482,7 +499,8 @@ export function buildCurated(
     corpus.creators.push({
       id: creatorId, tenant_id: tenantId, handle: 'dmitri.builds', display_name: 'Dmitri Okonkwo-Hale',
       followers: 120_000, baseline_er: 0.028, locale: 'en-US', timezone: 'America/New_York',
-      category: 'tech', is_minor: false, created_at: iso(daysAgo(220)),
+      category: 'tech', is_minor: false, email: 'dmitri.okonkwo-hale@creatormail.example',
+      created_at: iso(daysAgo(220)),
     });
     const assetId = cid('sev0c.asset');
     const postedAtMs = daysAgo(60);
@@ -582,7 +600,8 @@ export function buildCurated(
     corpus.creators.push({
       id: creatorId, tenant_id: tenantId, handle: 'petra.trains', display_name: 'Petra Lindgren',
       followers: 61_000, baseline_er: 0.037, locale: 'en-US', timezone: 'America/Los_Angeles',
-      category: 'fitness', is_minor: false, created_at: iso(daysAgo(210)),
+      category: 'fitness', is_minor: false, email: 'petra.lindgren@creatormail.example',
+      created_at: iso(daysAgo(210)),
     });
     const assetId = cid('dst.asset');
     const postedAtMs = daysAgo(20);
@@ -634,7 +653,8 @@ export function buildCurated(
     corpus.creators.push({
       id: creatorId, tenant_id: tenantId, handle: 'owen.cooks', display_name: 'Owen Castellane',
       followers: 39_000, baseline_er: 0.045, locale: 'en-US', timezone: 'America/New_York',
-      category: 'food', is_minor: false, created_at: iso(daysAgo(240)),
+      category: 'food', is_minor: false, email: 'owen.castellane@creatormail.example',
+      created_at: iso(daysAgo(240)),
     });
     const assetId = cid('midnight.asset');
     const postedAtMs = daysAgo(55);

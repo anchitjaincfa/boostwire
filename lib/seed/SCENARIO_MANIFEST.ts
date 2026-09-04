@@ -54,3 +54,40 @@ export function groupScenarioManifestByEntity(
   }
   return out;
 }
+
+// ---------------------------------------------------------------------------
+// Walkthrough links — the PLAINTEXT demo tokens/ids, for driving the demo end to end.
+//
+// The database only ever stores `sha256(token)` (see MagicLinkRow.token_hash / ShortlistRow.
+// token_hash) — these plaintext values are the ONLY place the actual bearer tokens live outside
+// the moment they were minted, which is exactly why they are surfaced here rather than
+// reconstructed by hashing forward from something guessable.
+// ---------------------------------------------------------------------------
+export interface WalkthroughLinks {
+  /** Opens the hero creator's offer: GET /c/<token> */
+  creatorOfferPath: string;
+  /** Logs the buyer in and lands on the hero handoff: consume via magic-link login, then /h/<id> */
+  buyerHandoffLoginToken: string;
+  heroHandoffId: string | null;
+  heroHandoffPath: string | null;
+  /** Public, no-login shortlist: GET /s/<token> */
+  shortlistPath: string;
+}
+
+export async function buildWalkthroughLinks(demoNow: string, seed: number): Promise<WalkthroughLinks> {
+  // Reuses the full generator rather than re-deriving tokens independently, so this can never
+  // drift from what insert.ts actually persisted for the same (demoNow, seed).
+  const { generate } = await import('./generate');
+  const corpus = generate(demoNow, seed);
+  const heroAsset = corpus.licensedAssets.find((a) => a.platform_url.includes('zara.lindqvist'));
+  const heroLicenseTerm = heroAsset ? corpus.licenseTerms.find((lt) => lt.licensed_asset_id === heroAsset.id) : undefined;
+  const heroHandoff = heroLicenseTerm ? corpus.handoffs.find((h) => h.license_term_id === heroLicenseTerm.id) : undefined;
+
+  return {
+    creatorOfferPath: `/c/${corpus.meta.demoTokens.heroCreatorOfferMagicLink}`,
+    buyerHandoffLoginToken: corpus.meta.demoTokens.heroBuyerHandoffMagicLink,
+    heroHandoffId: heroHandoff?.id ?? null,
+    heroHandoffPath: heroHandoff ? `/h/${heroHandoff.id}` : null,
+    shortlistPath: `/s/${corpus.meta.demoTokens.heroShortlistToken}`,
+  };
+}

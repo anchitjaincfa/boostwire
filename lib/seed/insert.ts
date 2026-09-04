@@ -25,9 +25,20 @@ type Sql = ReturnType<typeof getSql>;
 type AnySql = Sql | Parameters<Parameters<Sql['begin']>[0]>[0];
 
 async function clearTenantData(tx: AnySql, tenantId: string): Promise<void> {
-  // Children before parents. Several FKs in db/migrations/0001_core.sql are RESTRICT or the
-  // Postgres default NO ACTION rather than CASCADE, so a bare `delete from tenant` would fail
-  // partway through — this explicit order is what actually works.
+  // Children before parents. Several FKs in db/migrations/0001_core.sql and 0002_workflow.sql
+  // are RESTRICT or the Postgres default NO ACTION rather than CASCADE, so a bare
+  // `delete from tenant` would fail partway through — this explicit order is what actually works.
+
+  // --- Workflow tables (0002_workflow.sql) first — they sit "above" the core rights tables ----
+  await tx`delete from shortlist_item where shortlist_id in (select id from shortlist where tenant_id = ${tenantId})`;
+  await tx`delete from shortlist where tenant_id = ${tenantId}`;
+  await tx`delete from offer where tenant_id = ${tenantId}`;
+  await tx`delete from sourced_post where tenant_id = ${tenantId}`;
+  await tx`delete from brief where tenant_id = ${tenantId}`;
+  await tx`delete from handoff where tenant_id = ${tenantId}`;
+  await tx`delete from destination_member where destination_id in (select id from advertiser_destination where tenant_id = ${tenantId})`;
+  await tx`delete from magic_link where tenant_id = ${tenantId}`;
+
   await tx`delete from incident_event where incident_id in (select id from incident where tenant_id = ${tenantId})`;
   await tx`delete from incident_finding where incident_id in (select id from incident where tenant_id = ${tenantId})`;
   await tx`delete from incident where tenant_id = ${tenantId}`;
@@ -77,7 +88,7 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
       await tx`insert into advertiser_destination ${tx(corpus.destinations, 'id', 'tenant_id', 'brand_id', 'legal_entity', 'business_center_id', 'ad_account_ids', 'countries', 'agency_of_record', 'created_at')}`;
     }
     if (corpus.creators.length) {
-      await tx`insert into creator ${tx(corpus.creators, 'id', 'tenant_id', 'handle', 'display_name', 'followers', 'baseline_er', 'locale', 'timezone', 'category', 'is_minor', 'created_at')}`;
+      await tx`insert into creator ${tx(corpus.creators, 'id', 'tenant_id', 'handle', 'display_name', 'followers', 'baseline_er', 'locale', 'timezone', 'category', 'is_minor', 'email', 'created_at')}`;
     }
     if (corpus.licensedAssets.length) {
       await tx`insert into licensed_asset ${tx(corpus.licensedAssets, 'id', 'tenant_id', 'creator_id', 'platform', 'platform_url', 'caption', 'posted_at', 'duration_s', 'music_source', 'features_minor', 'created_at')}`;
@@ -130,6 +141,20 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
       await tx`insert into winddown_task ${tx(corpus.winddownTasks, 'id', 'tenant_id', 'license_term_id', 'owner_id', 'due_at', 'acknowledged_at', 'proof_artifact_id', 'closed_at')}`;
     }
 
+    // --- Portal identity + workflow tables that only need app_user/brand/destination -----------
+    // (brief.destination_id, magic_link.user_id, destination_member.* — all already inserted
+    // above). `offer`, `handoff`, `shortlist`, `shortlist_item` come LATER: they reference
+    // `sourced_post`, which is inserted below in the jsonb section (component_scores is jsonb).
+    if (corpus.magicLinks.length) {
+      await tx`insert into magic_link ${tx(corpus.magicLinks, 'id', 'tenant_id', 'user_id', 'token_hash', 'purpose', 'consumed_at', 'expires_at', 'created_at')}`;
+    }
+    if (corpus.destinationMembers.length) {
+      await tx`insert into destination_member ${tx(corpus.destinationMembers, 'destination_id', 'user_id', 'added_at')}`;
+    }
+    if (corpus.briefs.length) {
+      await tx`insert into brief ${tx(corpus.briefs, 'id', 'tenant_id', 'brand_id', 'destination_id', 'name', 'product_sku', 'objective', 'kpi', 'target_geos', 'budget_usd', 'flight_start', 'flight_end', 'landing_url', 'cta', 'permitted_claims', 'forbidden_themes', 'competitor_terms', 'target_cpa_usd', 'status', 'created_at')}`;
+    }
+
     // --- jsonb-bearing tables: row-by-row, jsonbParam() + ::text::jsonb every time ------------
     if (corpus.creativeVersions.length) {
       await Promise.all(
@@ -177,6 +202,30 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
           `,
         ),
       );
+    }
+    if (corpus.sourcedPosts.length) {
+      await Promise.all(
+        corpus.sourcedPosts.map(
+          (s) => tx`
+            insert into sourced_post (id, tenant_id, brief_id, licensed_asset_id, priority_points, component_scores, stage, sourced_at)
+            values (${s.id}, ${s.tenant_id}, ${s.brief_id}, ${s.licensed_asset_id}, ${s.priority_points}, ${jsonbParam(s.component_scores)}::text::jsonb, ${s.stage}, ${s.sourced_at})
+          `,
+        ),
+      );
+    }
+
+    // --- Tables that reference sourced_post — must come after it lands above -------------------
+    if (corpus.offers.length) {
+      await tx`insert into offer ${tx(corpus.offers, 'id', 'tenant_id', 'sourced_post_id', 'creator_id', 'creator_ask_usd', 'brand_price_usd', 'duration_days', 'exclusivity', 'state', 'expires_at', 'created_at')}`;
+    }
+    if (corpus.handoffs.length) {
+      await tx`insert into handoff ${tx(corpus.handoffs, 'id', 'tenant_id', 'license_term_id', 'destination_id', 'state', 'import_verified_at', 'import_evidence_id', 'created_at')}`;
+    }
+    if (corpus.shortlists.length) {
+      await tx`insert into shortlist ${tx(corpus.shortlists, 'id', 'tenant_id', 'brief_id', 'token_hash', 'title', 'note', 'created_at', 'expires_at')}`;
+    }
+    if (corpus.shortlistItems.length) {
+      await tx`insert into shortlist_item ${tx(corpus.shortlistItems, 'shortlist_id', 'sourced_post_id', 'position')}`;
     }
   });
 

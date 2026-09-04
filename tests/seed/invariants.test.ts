@@ -9,13 +9,14 @@
  * loose — it is there to catch the model breaking, not to pin an exact number.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
+import { createHash } from 'node:crypto';
 
 import { generate } from '@/lib/seed/generate';
 import { buildCurated } from '@/lib/seed/curated';
 import { buildScenarioManifest } from '@/lib/seed/SCENARIO_MANIFEST';
 import { mulberry32, forkRng, uuidFrom, lognormal, zeroInflated, jitter, gaussian } from '@/lib/seed/rng';
 import { screenAsset } from '@/lib/seed/screening';
-import type { SeedCorpus } from '@/lib/seed/types';
+import type { IncidentRow, SeedCorpus } from '@/lib/seed/types';
 
 import { assess, presentationLabel, isProven, type Attestation } from '@/lib/contract/attestation';
 import { fingerprint, FINGERPRINT_VERSION, laneOf } from '@/lib/contract/incident';
@@ -427,7 +428,7 @@ describe('healthy cases dominate', () => {
     // count a clean, robust proxy for "how many deals got flagged", without needing an
     // incident -> asset foreign key the schema deliberately does not have.
     const curatedRootCauses = new Set([
-      'AUTHORIZATION_WINDOW_CONFLICT', 'DUPLICATE_ADS_CONSUMING_ASSET', 'WRONG_ACCOUNT_REDEMPTION', 'AUTHORIZATION_REVOKED',
+      'AUTHORIZATION_WINDOW_CONFLICT', 'LICENSE_TERM_ENDED', 'WRONG_ACCOUNT_REDEMPTION', 'AUTHORIZATION_REVOKED',
     ]);
     const backgroundIncidentCount = corpus.incidents.filter((i) => !curatedRootCauses.has(i.root_cause_code)).length;
     const totalDeals = Object.keys(corpus.meta.dealStageByAssetId).filter(
@@ -669,6 +670,105 @@ describe('demo credentials', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Portal identity + workflow — the gap CI actually found: without these, the creator portal
+// and the buyer handoff cannot resolve anyone.
+// ---------------------------------------------------------------------------
+
+describe('portal identity + workflow', () => {
+  it('every creator has a matching creator-role app_user with an IDENTICAL id', () => {
+    // w5/lib/creator-data.ts resolves "whose offer is this" by assuming a creator-role
+    // app_user.id is seeded EQUAL to the corresponding creator.id — this is the one invariant
+    // that makes the whole creator portal resolvable at all.
+    const creatorUsersById = new Map(
+      corpus.appUsers.filter((u) => u.role === 'creator').map((u) => [u.id, u]),
+    );
+    expect(creatorUsersById.size).toBe(corpus.creators.length);
+    for (const c of corpus.creators) {
+      const u = creatorUsersById.get(c.id);
+      expect(u).toBeTruthy();
+      expect(u!.email).toBe(c.email);
+      expect(u!.display_name).toBe(c.display_name);
+      expect(u!.password_hash).toBeNull(); // creators use magic links, never a password
+    }
+  });
+
+  it('every advertiser_destination has at least one destination_member', () => {
+    // lib/auth.ts#isDestinationMember is the control that makes a forwarded handoff link
+    // worthless on its own — every destination needs at least one enrolled buyer account.
+    const memberDestinationIds = new Set(corpus.destinationMembers.map((m) => m.destination_id));
+    for (const d of corpus.destinations) {
+      expect(memberDestinationIds.has(d.id)).toBe(true);
+    }
+    // Every member must resolve to a real buyer-role app_user.
+    const buyerIds = new Set(corpus.appUsers.filter((u) => u.role === 'buyer').map((u) => u.id));
+    for (const m of corpus.destinationMembers) {
+      expect(buyerIds.has(m.user_id)).toBe(true);
+    }
+  });
+
+  it('seeded magic-link tokens hash to the stored token_hash', () => {
+    expect(corpus.magicLinks.length).toBeGreaterThan(0);
+    const sha256Hex = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
+    const creatorLinkHash = sha256Hex(corpus.meta.demoTokens.heroCreatorOfferMagicLink);
+    const buyerLinkHash = sha256Hex(corpus.meta.demoTokens.heroBuyerHandoffMagicLink);
+    expect(corpus.magicLinks.some((m) => m.purpose === 'creator_offer' && m.token_hash === creatorLinkHash)).toBe(true);
+    expect(corpus.magicLinks.some((m) => m.purpose === 'buyer_handoff' && m.token_hash === buyerLinkHash)).toBe(true);
+    // The hash must actually be a hash, never the plaintext token itself.
+    expect(creatorLinkHash).not.toBe(corpus.meta.demoTokens.heroCreatorOfferMagicLink);
+  });
+
+  it('no seeded magic_link is already consumed or already expired', () => {
+    const nowMs = Date.parse(DEMO_NOW);
+    for (const m of corpus.magicLinks) {
+      expect(m.consumed_at).toBeNull();
+      expect(Date.parse(m.expires_at)).toBeGreaterThan(nowMs);
+    }
+  });
+
+  it('the hero creator has a resolvable offer under a real brief', () => {
+    const heroCreator = corpus.creators.find((c) => c.handle === 'zara.lindqvist')!;
+    const heroOffer = corpus.offers.find((o) => o.creator_id === heroCreator.id);
+    expect(heroOffer).toBeTruthy();
+    const sourcedPost = corpus.sourcedPosts.find((sp) => sp.id === heroOffer!.sourced_post_id)!;
+    expect(sourcedPost).toBeTruthy();
+    const brief = corpus.briefs.find((b) => b.id === sourcedPost.brief_id)!;
+    expect(brief).toBeTruthy();
+    expect(brief.brand_id).toBe(corpus.brands.find((b) => b.name === 'Ferro Fitness')!.id);
+  });
+
+  it('offer.duration_days always satisfies the DB check constraint {7, 30, 60, 365}', () => {
+    const allowed = new Set([7, 30, 60, 365]);
+    expect(corpus.offers.length).toBeGreaterThan(0);
+    for (const o of corpus.offers) expect(allowed.has(o.duration_days)).toBe(true);
+  });
+
+  it('at least one handoff is issued and at least one is import_verified', () => {
+    expect(corpus.handoffs.length).toBeGreaterThan(0);
+    expect(corpus.handoffs.some((h) => h.state === 'issued')).toBe(true);
+    expect(corpus.handoffs.some((h) => h.state === 'import_verified')).toBe(true);
+  });
+
+  it('every handoff references a real license_term and destination', () => {
+    const licenseTermIds = new Set(corpus.licenseTerms.map((lt) => lt.id));
+    const destinationIds = new Set(corpus.destinations.map((d) => d.id));
+    for (const h of corpus.handoffs) {
+      expect(licenseTermIds.has(h.license_term_id)).toBe(true);
+      expect(destinationIds.has(h.destination_id)).toBe(true);
+    }
+  });
+
+  it('the shortlist is reachable and carries no credential-shaped column', () => {
+    expect(corpus.shortlists.length).toBeGreaterThan(0);
+    const shortlist = corpus.shortlists[0];
+    const items = corpus.shortlistItems.filter((i) => i.shortlist_id === shortlist.id);
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.length).toBeLessThanOrEqual(5); // "one page, five ads"
+    const sha256Hex = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
+    expect(shortlist.token_hash).toBe(sha256Hex(corpus.meta.demoTokens.heroShortlistToken));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // The hero scenario, precisely
 // ---------------------------------------------------------------------------
 
@@ -726,7 +826,7 @@ describe('hero scenario', () => {
   });
 
   it('exactly ONE incident enumerates both duplicate ads across two campaigns, deduped by the licence-term boundary (not the ad ids)', () => {
-    const dupIncidents = corpus.incidents.filter((i) => i.root_cause_code === 'DUPLICATE_ADS_CONSUMING_ASSET');
+    const dupIncidents = corpus.incidents.filter((i) => i.root_cause_code === 'LICENSE_TERM_ENDED');
     expect(dupIncidents.length).toBe(1);
     const findings = corpus.incidentFindings.filter((f) => f.incident_id === dupIncidents[0].id);
     expect(findings.length).toBe(2);
@@ -736,12 +836,12 @@ describe('hero scenario', () => {
     // Prove the dedupe rule directly: two findings with different ad ids but the SAME
     // fingerprint tuple (rootCause + governedSubjectId + obligationInstanceId + remediationScope)
     // collapse to one incident — this is what actually enforces "not the ad ids".
-    const base = { fingerprintVersion: FINGERPRINT_VERSION, tenantId: DEMO_TENANT_ID, rootCauseCode: 'DUPLICATE_ADS_CONSUMING_ASSET' as const, governedSubjectType: 'licensed_asset' as const, governedSubjectId: 'asset-x', obligationType: 'license_term' as const, obligationInstanceId: 'oblig-x', remediationScopeType: 'license_term' as const, remediationScopeId: 'term-x' };
+    const base = { fingerprintVersion: FINGERPRINT_VERSION, tenantId: DEMO_TENANT_ID, rootCauseCode: 'LICENSE_TERM_ENDED' as const, governedSubjectType: 'licensed_asset' as const, governedSubjectId: 'asset-x', obligationType: 'license_term' as const, obligationInstanceId: 'oblig-x', remediationScopeType: 'license_term' as const, remediationScopeId: 'term-x' };
     expect(fingerprint(base)).toBe(fingerprint(base)); // ad id is not even a field — same input, same hash
   });
 
   it('the duplicate-ads incident is SEV-0 with an exposure predicate, resolved by proof of deletion', () => {
-    const inc = corpus.incidents.find((i) => i.root_cause_code === 'DUPLICATE_ADS_CONSUMING_ASSET')!;
+    const inc = corpus.incidents.find((i) => i.root_cause_code === 'LICENSE_TERM_ENDED')!;
     expect(inc.severity).toBe('SEV_0');
     expect(inc.exposure_predicates).toContain('delivery_observed_after_boundary');
     expect(inc.state).toBe('resolved');
@@ -751,11 +851,11 @@ describe('hero scenario', () => {
   });
 
   it('both duplicate ads are shown deleted, and lane projection puts the resolved incident nowhere ("resolved" is null)', () => {
-    const inc = corpus.incidents.find((i) => i.root_cause_code === 'DUPLICATE_ADS_CONSUMING_ASSET')!;
+    const inc = corpus.incidents.find((i) => i.root_cause_code === 'LICENSE_TERM_ENDED')!;
     const ads = corpus.observedAds.filter((a) => a.tenant_id === DEMO_TENANT_ID && corpus.creativeVersions.some((cv) => cv.id === a.creative_version_id && cv.licensed_asset_id === findAsset().id));
     expect(ads.length).toBe(2);
     for (const ad of ads) expect(ad.status).toBe('deleted');
-    expect(laneOf(inc, DEMO_NOW)).toBeNull();
+    expect(laneOf(forLane(inc), DEMO_NOW)).toBeNull();
   });
 });
 
@@ -779,14 +879,14 @@ describe('the other two curated SEV-0 incidents', () => {
     expect(inc.severity).toBe('SEV_0');
     expect(inc.exposure_predicates).toContain('buyer_reports_active_delivery');
     expect(inc.resolved_at).toBeNull();
-    expect(laneOf(inc, DEMO_NOW)).toBe('stop_now');
+    expect(laneOf(forLane(inc), DEMO_NOW)).toBe('stop_now');
   });
 
   it('SEV-0 can never be suppressed away, per the frozen contract', () => {
     const sev0 = corpus.incidents.filter((i) => i.severity === 'SEV_0');
     for (const inc of sev0) {
       const withSuppression = { ...inc, suppressed_until: '2099-01-01T00:00:00.000Z' as string };
-      expect(laneOf(withSuppression, DEMO_NOW)).toBe('stop_now');
+      expect(laneOf(forLane(withSuppression), DEMO_NOW)).toBe('stop_now');
     }
   });
 });
@@ -818,7 +918,7 @@ describe('SCENARIO_MANIFEST', () => {
   it('documents the hero incidents and the persona fixtures', () => {
     const manifest = buildScenarioManifest(DEMO_NOW, SEED, corpus.brands, corpus.destinations);
     expect(manifest.length).toBeGreaterThan(10);
-    const heroDup = corpus.incidents.find((i) => i.root_cause_code === 'DUPLICATE_ADS_CONSUMING_ASSET')!;
+    const heroDup = corpus.incidents.find((i) => i.root_cause_code === 'LICENSE_TERM_ENDED')!;
     expect(manifest.some((m) => m.id === heroDup.id)).toBe(true);
     expect(manifest.some((m) => m.entity === 'creator' && m.note.toLowerCase().includes('near-duplicate'))).toBe(true);
   });
@@ -883,6 +983,23 @@ describe('rng distribution helpers', () => {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * `laneOf()` (lib/contract/incident.ts — FROZEN) takes the contract's own camelCase
+ * `Pick<Incident, 'severity'|'state'|'runbookDeadline'|'suppressedUntil'|'safeThrough'>`, but
+ * every incident row this suite works with is an `IncidentRow` from lib/seed/types.ts, which is
+ * snake_case to match the DB columns directly. This adapter is the ONLY thing that bridges them —
+ * never widen laneOf's own parameter type to accept snake_case instead.
+ */
+function forLane(i: Pick<IncidentRow, 'severity' | 'state' | 'runbook_deadline' | 'suppressed_until' | 'safe_through'>) {
+  return {
+    severity: i.severity,
+    state: i.state,
+    runbookDeadline: i.runbook_deadline,
+    suppressedUntil: i.suppressed_until,
+    safeThrough: i.safe_through,
+  };
+}
 
 function groupBy<T, K>(items: readonly T[], key: (t: T) => K): Map<K, T[]> {
   const m = new Map<K, T[]>();

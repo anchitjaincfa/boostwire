@@ -34,13 +34,16 @@ import type {
   AttestationRow,
   AuthorizationGrantRow,
   BrandRow,
+  BriefRow,
   ClauseRow,
   CompiledControlRow,
   CreativeVersionRow,
   CreatorRow,
   AdvertiserDestinationRow,
   DealStage,
+  DestinationMemberRow,
   EvidenceArtifactRow,
+  HandoffRow,
   ImportManifestRow,
   IncidentEventRow,
   IncidentFindingRow,
@@ -48,12 +51,33 @@ import type {
   LicenseTermRow,
   LicenseTermVersionRow,
   LicensedAssetRow,
+  MagicLinkRow,
   MusicSource,
   ObservedAdRow,
+  OfferDurationDays,
+  OfferExclusivity,
+  OfferRow,
+  OfferState,
   PostMetricSnapshotRow,
   SeedCorpus,
+  ShortlistItemRow,
+  ShortlistRow,
+  SourcedPostRow,
+  SourcedPostStage,
   WinddownTaskRow,
 } from './types';
+import { OFFER_DURATION_DAYS } from './types';
+
+/**
+ * Deterministic demo token: never Math.random, never a real secret. Hashed with `sha256()`
+ * below before storage — byte-identical to `lib/auth.ts#hashToken` (also plain
+ * `sha256(token).hex()`), without importing that 'server-only'-guarded module into a plain seed
+ * script. Only the plaintext returned here (surfaced via SCENARIO_MANIFEST.ts) ever leaves this
+ * file — the stored `token_hash` column never yields a usable token on its own.
+ */
+function demoToken(label: string): string {
+  return `demo-${label}`;
+}
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
@@ -315,6 +339,9 @@ interface DealResult {
   observedAds: ObservedAdRow[];
   windowEndMs?: number;
   destinationId?: string;
+  durationDays?: number;
+  exclusivity?: Exclusivity;
+  priceUsd?: number;
 }
 
 const DURATION_WEIGHTS: (readonly [number, number])[] = [[14, 10], [30, 35], [60, 30], [90, 15], [180, 10]];
@@ -431,6 +458,9 @@ function buildDeal(params: {
     evidenceArtifacts: [],
     observedAds: [],
     destinationId: destination.id,
+    durationDays,
+    exclusivity,
+    priceUsd,
   };
 
   const stageRank: Record<DealStage, number> = {
@@ -756,6 +786,7 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
   const creators: CreatorRow[] = creatorPersonas.map((c) => ({
     id: c.id, tenant_id: tenantId, handle: c.handle, display_name: c.displayName, followers: c.followers,
     baseline_er: c.baselineEr, locale: c.locale, timezone: c.timezone, category: c.category, is_minor: c.isMinor,
+    email: c.email,
     created_at: iso(demoNowMs - int(forkRng(seed, `creator:${c.id}:created`), 200, 650) * DAY_MS),
   }));
 
@@ -842,6 +873,129 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
     if (!offeredIds.has(a.row.id)) dealStageByAssetId[a.row.id] = 'screened';
   }
 
+  // =============================================================================================
+  // Portal identity + commercial workflow (db/migrations/0002_workflow.sql).
+  //
+  // Without this section the creator portal and the buyer handoff cannot resolve ANYONE:
+  //  - the creator portal resolves "whose offer is this" from a creator-role app_user.id that is
+  //    seeded EQUAL to the corresponding creator.id (see w5/lib/creator-data.ts's own file-level
+  //    comment) — so every creator needs a matching app_user row, not just the hero.
+  //  - a handoff is unreachable without a destination_member row: a forwarded link must grant
+  //    nothing (lib/auth.ts#isDestinationMember), so every destination needs at least one member.
+  //  - the shortlist and creator-offer pages are rooted in `brief` -> `sourced_post` -> `offer` /
+  //    `shortlist_item`, not directly in `licensed_asset` — so every deal that already has a
+  //    license_term also gets a matching sourced_post + offer under a brief for its destination.
+  // =============================================================================================
+  const workflowIdRng = forkRng(seed, 'workflow:ids');
+
+  // --- Creator portal identities: one app_user per creator, id === creator.id ------------------
+  const creatorAppUsers: AppUserRow[] = creators.map((c) => ({
+    id: c.id, tenant_id: tenantId, email: c.email, display_name: c.display_name,
+    role: 'creator', password_hash: null, created_at: c.created_at,
+  }));
+
+  // --- Buyer portal identities + destination membership -----------------------------------------
+  const buyerAppUsers: AppUserRow[] = [];
+  const destinationMembers: DestinationMemberRow[] = [];
+  const briefs: BriefRow[] = [];
+  const briefIdByDestination = new Map<string, string>();
+  const BUYER_PASSWORD_PLACEHOLDER = 'scrypt$00$00'; // unusable: 1-byte key can never equal a real 64-byte scrypt key
+
+  for (const dest of destinations) {
+    const brand = brands.find((b) => b.id === dest.brand_id)!;
+    const slug = dest.legal_entity.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    const buyerId = uuidFrom(workflowIdRng);
+    buyerAppUsers.push({
+      id: buyerId, tenant_id: tenantId,
+      email: `media-desk@${slug || 'buyer'}.example`,
+      display_name: `${dest.legal_entity} media desk`,
+      role: 'buyer', password_hash: BUYER_PASSWORD_PLACEHOLDER,
+      created_at: dest.created_at,
+    });
+    destinationMembers.push({ destination_id: dest.id, user_id: buyerId, added_at: dest.created_at });
+
+    const briefId = uuidFrom(workflowIdRng);
+    briefIdByDestination.set(dest.id, briefId);
+    const product = pick(forkRng(seed, `workflow:brief:${dest.id}:product`), ['awareness', 'traffic', 'conversions', 'app_installs', 'retention'] as const);
+    briefs.push({
+      id: briefId, tenant_id: tenantId, brand_id: brand.id, destination_id: dest.id,
+      name: `${brand.name} — ${dest.legal_entity} brief`, product_sku: null, objective: product,
+      kpi: null, target_geos: dest.countries, budget_usd: null, flight_start: null, flight_end: null,
+      landing_url: null, cta: null, permitted_claims: [], forbidden_themes: [], competitor_terms: [],
+      target_cpa_usd: null, status: 'active', created_at: dest.created_at,
+    });
+  }
+
+  // --- sourced_post + offer: one pair per deal that reached at least 'offered' ------------------
+  function nearestOfferDuration(days: number): OfferDurationDays {
+    return OFFER_DURATION_DAYS.reduce((best, cur) => (Math.abs(cur - days) < Math.abs(best - days) ? cur : best));
+  }
+  function mapDealToWorkflowStage(
+    rng: RNG,
+    dealStage: DealStage,
+  ): { sourcedStage: SourcedPostStage; offerState: OfferState } {
+    switch (dealStage) {
+      case 'offered': {
+        const outcome = pickWeighted(rng, [['sent', 55], ['countered', 15], ['declined', 15], ['expired', 15]] as const);
+        const sourcedStage: SourcedPostStage = outcome === 'declined' ? 'rejected' : outcome === 'expired' ? 'abandoned' : 'offered';
+        return { sourcedStage, offerState: outcome };
+      }
+      case 'accepted':
+        return { sourcedStage: 'accepted', offerState: 'accepted' };
+      case 'authorized':
+      case 'imported':
+      case 'delivered':
+        return { sourcedStage: 'licensed', offerState: 'accepted' };
+      case 'expired':
+        return { sourcedStage: 'expired', offerState: 'accepted' };
+      default:
+        return { sourcedStage: 'sourced', offerState: 'draft' };
+    }
+  }
+
+  const sourcedPosts: SourcedPostRow[] = [];
+  const offers: OfferRow[] = [];
+  const handoffs: HandoffRow[] = [];
+
+  for (const [assetId, deal] of deals) {
+    if (!deal.licenseTerm || !deal.destinationId) continue;
+    const asset = assetsById.get(assetId)!;
+    const briefId = briefIdByDestination.get(deal.destinationId)!;
+    const wfRng = forkRng(seed, `workflow:deal:${assetId}`);
+    const { sourcedStage, offerState } = mapDealToWorkflowStage(wfRng, deal.stage);
+
+    const sourcedPostId = uuidFrom(workflowIdRng);
+    sourcedPosts.push({
+      id: sourcedPostId, tenant_id: tenantId, brief_id: briefId, licensed_asset_id: assetId,
+      priority_points: int(wfRng, 10, 95), component_scores: {}, stage: sourcedStage,
+      sourced_at: asset.row.created_at,
+    });
+
+    const durationDays = nearestOfferDuration(deal.durationDays ?? 30);
+    const exclusivity: OfferExclusivity = deal.exclusivity ?? 'none';
+    const brandPrice = deal.priceUsd ?? null;
+    const creatorAsk = brandPrice !== null ? Math.round(brandPrice * uniform(wfRng, 0.55, 0.8) * 100) / 100 : null;
+    offers.push({
+      id: uuidFrom(workflowIdRng), tenant_id: tenantId, sourced_post_id: sourcedPostId,
+      creator_id: asset.creator.id, creator_ask_usd: creatorAsk, brand_price_usd: brandPrice,
+      duration_days: durationDays, exclusivity, state: offerState,
+      expires_at: offerState === 'sent' || offerState === 'countered' ? iso(Date.parse(deal.licenseTerm.created_at) + 14 * DAY_MS) : null,
+      created_at: deal.licenseTerm.created_at,
+    });
+
+    // Handoff: only once the code has actually been issued (authorization_grant exists).
+    if (deal.authorizationGrant) {
+      const state: HandoffRow['state'] = deal.importManifest ? 'import_verified' : 'issued';
+      handoffs.push({
+        id: uuidFrom(workflowIdRng), tenant_id: tenantId, license_term_id: deal.licenseTerm.id,
+        destination_id: deal.destinationId, state,
+        import_verified_at: deal.importManifest ? deal.importManifest.committed_at : null,
+        import_evidence_id: deal.importManifest ? (deal.evidenceArtifacts[0]?.id ?? null) : null,
+        created_at: deal.authorizationGrant.created_at,
+      });
+    }
+  }
+
   // --- A handful of renewals (superseded license_term_versions), one with a real gap ---------
   // Local (not module-scoped) so repeated calls to generate() never leak state between calls —
   // that would silently break the determinism guarantee.
@@ -898,6 +1052,114 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
   // --- Curated hand-authored scenarios (hero + SEV-0s + edge-case fixtures) -----------------
   const curated = buildCurated(demoNow, tenantId, brands, destinations);
 
+  // --- Merge background + curated arrays that the walkthrough section below needs to look up --
+  const mergedCreators = [...creators, ...curated.creators];
+  const mergedLicensedAssets = [...licensedAssets, ...curated.licensedAssets];
+  const mergedLicenseTerms = [...licenseTerms, ...curated.licenseTerms];
+  const mergedDestinations = [...destinations, ...curated.destinations];
+
+  // =============================================================================================
+  // Walkthrough portal artifacts: the hero creator's offer, a magic link for it, a magic link
+  // into the buyer handoff, a handoff row per curated scenario, and one shortlist ("one page,
+  // five ads") for the Ferro Fitness brief the hero and DST fixture both live under.
+  // =============================================================================================
+  const walkthroughIdRng = forkRng(seed, 'walkthrough:ids');
+  const walkthroughMagicLinks: MagicLinkRow[] = [];
+  const walkthroughHandoffs: HandoffRow[] = [];
+  const walkthroughSourcedPosts: SourcedPostRow[] = [];
+  const walkthroughOffers: OfferRow[] = [];
+  const walkthroughShortlists: ShortlistRow[] = [];
+  const walkthroughShortlistItems: ShortlistItemRow[] = [];
+
+  const heroCreator = mergedCreators.find((c) => c.handle === 'zara.lindqvist');
+  const heroAsset = mergedLicensedAssets.find((a) => a.platform_url.includes('zara.lindqvist'));
+  const heroLicenseTerm = heroAsset ? mergedLicenseTerms.find((lt) => lt.licensed_asset_id === heroAsset.id) : undefined;
+  const ferroFitness = brands.find((b) => b.name === 'Ferro Fitness');
+  const ferroDestination = ferroFitness ? mergedDestinations.find((d) => d.brand_id === ferroFitness.id) : undefined;
+  const ferroBrief = ferroDestination ? briefIdByDestination.get(ferroDestination.id) : undefined;
+  const ferroBuyerId = ferroDestination ? destinationMembers.find((m) => m.destination_id === ferroDestination.id)?.user_id : undefined;
+
+  const heroCreatorMagicLinkToken = demoToken(`creator-offer-${heroCreator?.id ?? 'unknown'}`);
+  const heroBuyerHandoffMagicLinkToken = demoToken(`buyer-handoff-${ferroBuyerId ?? 'unknown'}`);
+  const heroShortlistToken = demoToken('shortlist-ferro-fitness');
+
+  let heroSourcedPostId: string | null = null;
+  if (heroCreator && heroAsset && heroLicenseTerm && ferroBrief) {
+    heroSourcedPostId = uuidFrom(walkthroughIdRng);
+    walkthroughSourcedPosts.push({
+      id: heroSourcedPostId, tenant_id: tenantId, brief_id: ferroBrief, licensed_asset_id: heroAsset.id,
+      priority_points: 92, component_scores: { reach: 40, brand_fit: 38, availability: 14 },
+      stage: 'licensed', sourced_at: heroAsset.created_at,
+    });
+    const heroV1 = curated.licenseTermVersions.find((v) => v.license_term_id === heroLicenseTerm.id && v.version_no === 1);
+    walkthroughOffers.push({
+      id: uuidFrom(walkthroughIdRng), tenant_id: tenantId, sourced_post_id: heroSourcedPostId,
+      creator_id: heroCreator.id, creator_ask_usd: heroV1 ? Math.round(heroV1.price_usd * 0.7 * 100) / 100 : null,
+      brand_price_usd: heroV1 ? heroV1.price_usd : null, duration_days: 30, exclusivity: 'none',
+      state: 'accepted', expires_at: null, created_at: heroLicenseTerm.created_at,
+    });
+
+    // Magic link the walkthrough opens as the creator — deterministic token, unconsumed, expires
+    // well in the future so a reset never finds it already gone.
+    walkthroughMagicLinks.push({
+      id: uuidFrom(walkthroughIdRng), tenant_id: tenantId, user_id: heroCreator.id,
+      token_hash: sha256(heroCreatorMagicLinkToken), purpose: 'creator_offer',
+      consumed_at: null, expires_at: iso(demoNowMs + 30 * DAY_MS), created_at: iso(demoNowMs - HOUR_MS),
+    });
+  }
+
+  if (ferroBuyerId) {
+    walkthroughMagicLinks.push({
+      id: uuidFrom(walkthroughIdRng), tenant_id: tenantId, user_id: ferroBuyerId,
+      token_hash: sha256(heroBuyerHandoffMagicLinkToken), purpose: 'buyer_handoff',
+      consumed_at: null, expires_at: iso(demoNowMs + 30 * DAY_MS), created_at: iso(demoNowMs - HOUR_MS),
+    });
+  }
+
+  // Handoffs for every curated scenario (hero, the two other SEV-0s, DST, midnight/renewal-gap) —
+  // narratively state-matched, reusing the SAME license_term_id/destination_id those scenarios
+  // already built. This is what makes '/h/<id>' reachable for each of them.
+  const CURATED_HANDOFF_LABELS: { assetUrlIncludes: string; state: HandoffRow['state'] }[] = [
+    { assetUrlIncludes: 'zara.lindqvist', state: 'import_verified' }, // hero: flight went live
+    { assetUrlIncludes: 'marisol.fenwick', state: 'revoked' }, // sev0b: credential revoked after remediation
+    { assetUrlIncludes: 'dmitri.builds', state: 'revealed' }, // sev0c: still open, code was revealed
+    { assetUrlIncludes: 'petra.trains', state: 'issued' }, // DST fixture: authorized, not yet imported
+    { assetUrlIncludes: 'owen.cooks', state: 'import_verified' }, // midnight/renewal-gap fixture: flew once
+  ];
+  for (const label of CURATED_HANDOFF_LABELS) {
+    const asset = mergedLicensedAssets.find((a) => a.platform_url.includes(label.assetUrlIncludes));
+    const lt = asset && mergedLicenseTerms.find((l) => l.licensed_asset_id === asset.id);
+    if (!lt) continue;
+    // Find the import manifest whose row_count/artifact actually belongs to THIS license term's
+    // destination — unambiguous here since at most one curated scenario per destination reaches
+    // 'import_verified' (hero on Ferro Fitness, the midnight fixture on Verdant Foods).
+    const manifest = curated.importManifests.find((m) => m.destination_id === lt.destination_id);
+    walkthroughHandoffs.push({
+      id: uuidFrom(walkthroughIdRng), tenant_id: tenantId, license_term_id: lt.id, destination_id: lt.destination_id,
+      state: label.state,
+      import_verified_at: label.state === 'import_verified' && manifest ? manifest.committed_at : null,
+      // Reuse the import manifest's OWN artifact_id rather than re-deriving it by filename match.
+      import_evidence_id: label.state === 'import_verified' ? (manifest?.artifact_id ?? null) : null,
+      created_at: lt.created_at,
+    });
+  }
+
+  // Shortlist: "one page, five ads" for the Ferro Fitness brief — the hero post plus four
+  // background posts already sourced under the same brief.
+  if (ferroBrief && heroSourcedPostId) {
+    const backgroundUnderFerro = sourcedPosts.filter((sp) => sp.brief_id === ferroBrief).slice(0, 4);
+    const shortlistId = uuidFrom(walkthroughIdRng);
+    walkthroughShortlists.push({
+      id: shortlistId, tenant_id: tenantId, brief_id: ferroBrief, token_hash: sha256(heroShortlistToken),
+      title: 'Ferro Fitness — Q3 shortlist', note: 'Five posts cleared for outreach this cycle.',
+      created_at: iso(demoNowMs - 20 * DAY_MS), expires_at: iso(demoNowMs + 40 * DAY_MS),
+    });
+    const items = [heroSourcedPostId, ...backgroundUnderFerro.map((sp) => sp.id)];
+    items.forEach((sourcedPostId, i) => {
+      walkthroughShortlistItems.push({ shortlist_id: shortlistId, sourced_post_id: sourcedPostId, position: i + 1 });
+    });
+  }
+
   const funnel = {
     sourced: eligible.length,
     screened: screened.length,
@@ -910,14 +1172,14 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
 
   const corpus: SeedCorpus = {
     tenant: { id: tenantId, slug: DEMO_TENANT_SLUG },
-    appUsers: [...appUsers, ...curated.appUsers],
+    appUsers: [...appUsers, ...creatorAppUsers, ...buyerAppUsers, ...curated.appUsers],
     brands: [...brands, ...curated.brands],
-    destinations: [...destinations, ...curated.destinations],
-    creators: [...creators, ...curated.creators],
-    licensedAssets: [...licensedAssets, ...curated.licensedAssets],
+    destinations: mergedDestinations,
+    creators: mergedCreators,
+    licensedAssets: mergedLicensedAssets,
     creativeVersions: [...creativeVersions, ...curated.creativeVersions],
     metricSnapshots: [...metricSnapshots, ...curated.metricSnapshots],
-    licenseTerms: [...licenseTerms, ...curated.licenseTerms],
+    licenseTerms: mergedLicenseTerms,
     licenseTermVersions: [...licenseTermVersions, ...curated.licenseTermVersions],
     clauses: [...clauses, ...curated.clauses],
     compiledControls: [...compiledControls, ...curated.compiledControls],
@@ -931,9 +1193,22 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
     incidentFindings: [...bg.findings, ...curated.incidentFindings],
     incidentEvents: [...bg.events, ...incidentEventsGap, ...curated.incidentEvents],
     winddownTasks: [...winddownTasks, ...curated.winddownTasks],
+    magicLinks: [...walkthroughMagicLinks, ...curated.magicLinks],
+    destinationMembers: [...destinationMembers, ...curated.destinationMembers],
+    handoffs: [...handoffs, ...walkthroughHandoffs, ...curated.handoffs],
+    briefs: [...briefs, ...curated.briefs],
+    sourcedPosts: [...sourcedPosts, ...walkthroughSourcedPosts, ...curated.sourcedPosts],
+    offers: [...offers, ...walkthroughOffers, ...curated.offers],
+    shortlists: [...walkthroughShortlists, ...curated.shortlists],
+    shortlistItems: [...walkthroughShortlistItems, ...curated.shortlistItems],
     meta: {
       demoNow, seed, funnel,
       dealStageByAssetId: { ...dealStageByAssetId, ...curated.dealStageByAssetId },
+      demoTokens: {
+        heroCreatorOfferMagicLink: heroCreatorMagicLinkToken,
+        heroBuyerHandoffMagicLink: heroBuyerHandoffMagicLinkToken,
+        heroShortlistToken,
+      },
     },
   };
 
