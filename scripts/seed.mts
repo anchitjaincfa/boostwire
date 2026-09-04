@@ -4,7 +4,7 @@
  * The corpus is DETERMINISTIC: the same (demoNow, seed) produces byte-identical output, so the
  * curated incident ids the console deep-links to stay stable across reseeds.
  */
-import { seedDatabase } from '../lib/seed/insert.ts';
+import { seedDatabase } from '../lib/seed/insert';
 
 const demoNow = process.env.DEMO_NOW ?? new Date().toISOString();
 const seed = Number(process.env.SEED ?? 20260904);

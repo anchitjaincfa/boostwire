@@ -273,6 +273,12 @@ export function correlate(
           reasonCodes: e.reasonCodes,
           sourceClauseId: e.sourceClauseId,
           adKey: graph.subjectAdKey,
+          // SEAM (found during integration): the handoff surface decides whether to BLOCK a
+          // credential reveal by looking for the licence/asset id in this payload. Without these
+          // two keys the lookup silently matches nothing, and an open SEV-0 would fail to block a
+          // reveal. Both sides are asserted together in tests/contract/integration.test.ts.
+          licenseTermId: input.licenseTermVersion.licenseTermId,
+          licensedAssetId: input.licensedAssetId,
         },
         observedAt: asOf,
       })),

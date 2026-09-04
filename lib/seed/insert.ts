@@ -19,9 +19,12 @@ import { getSql, jsonbParam } from '@/lib/db';
 import { assertDemoTenant, DEMO_TENANT_NAME } from '@/lib/contract/tenant';
 import type { SeedCorpus } from './types';
 
+// `sql.begin()` yields a TransactionSql, which is NOT assignable to Sql. Every helper here runs
+// inside the seeding transaction, so accept whichever the caller holds.
 type Sql = ReturnType<typeof getSql>;
+type AnySql = Sql | Parameters<Parameters<Sql['begin']>[0]>[0];
 
-async function clearTenantData(tx: Sql, tenantId: string): Promise<void> {
+async function clearTenantData(tx: AnySql, tenantId: string): Promise<void> {
   // Children before parents. Several FKs in db/migrations/0001_core.sql are RESTRICT or the
   // Postgres default NO ACTION rather than CASCADE, so a bare `delete from tenant` would fail
   // partway through — this explicit order is what actually works.
@@ -48,7 +51,7 @@ async function clearTenantData(tx: Sql, tenantId: string): Promise<void> {
   await tx`delete from app_user where tenant_id = ${tenantId}`;
 }
 
-async function ensureTenant(tx: Sql, tenantId: string, slug: string): Promise<void> {
+async function ensureTenant(tx: AnySql, tenantId: string, slug: string): Promise<void> {
   await tx`
     insert into tenant (id, slug, name)
     values (${tenantId}, ${slug}, ${DEMO_TENANT_NAME})
