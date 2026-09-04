@@ -1,0 +1,100 @@
+name: scaffold
+
+on:
+  workflow_dispatch:
+    inputs:
+      next_version:
+        description: "create-next-app version to pin"
+        required: true
+        default: "16.3.4"
+
+permissions:
+  contents: write
+
+jobs:
+  scaffold:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Generate Next.js app with pinned create-next-app
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/gen
+          cd /tmp/gen
+          npx --yes create-next-app@${{ inputs.next_version }} app \
+            --ts --app --tailwind --eslint --no-src-dir --turbopack \
+            --import-alias "@/*" --use-npm --skip-install --disable-git --yes
+
+      - name: Overlay generated tree into repo (never touching .git or .github)
+        run: |
+          set -euxo pipefail
+          rsync -a --exclude '.git' --exclude '.github' /tmp/gen/app/ ./
+          ls -la
+
+      - name: Assert framework wiring is what we think it is
+        run: |
+          set -euxo pipefail
+          test -f package.json
+          test -f tsconfig.json
+          test -f next.config.ts
+          test -f app/layout.tsx
+          test -f app/page.tsx
+          test -f postcss.config.mjs
+          grep -q '"next"' package.json
+          grep -q '@tailwindcss/postcss' postcss.config.mjs
+
+      - name: Pin runtime + dev dependencies
+        run: |
+          set -euxo pipefail
+          npm pkg set dependencies.zod="4.5.4"
+          npm pkg set dependencies.postgres="3.4.9"
+          npm pkg set dependencies.date-fns="4.4.0"
+          npm pkg set dependencies.lucide-react="1.40.0"
+          npm pkg set dependencies.clsx="2.1.1"
+          npm pkg set dependencies.tailwind-merge="3.6.0"
+          npm pkg set devDependencies.vitest="5.0.0"
+          npm pkg set scripts.typegen="next typegen"
+          npm pkg set scripts.typecheck="next typegen && tsc --noEmit"
+          npm pkg set scripts.test="vitest run"
+          npm pkg set scripts.verify="npm run typecheck && npm run test"
+          cat package.json
+
+      - name: Install (authors the lockfile)
+        run: npm install
+
+      - name: Prove the lockfile is reproducible
+        run: |
+          set -euxo pipefail
+          npm ci
+          npm install --package-lock-only --ignore-scripts
+          git diff --exit-code -- package-lock.json
+
+      - name: Record what actually resolved
+        run: |
+          npm ls typescript eslint next react tailwindcss vitest zod postgres || true
+          node -p "'typescript=' + require('typescript/package.json').version"
+
+      - name: Typecheck (next typegen must run first on Next 16)
+        run: |
+          set -euxo pipefail
+          npx next typegen
+          npx tsc --noEmit
+
+      - name: Build
+        run: npx next build
+
+      - name: Push generated branch
+        run: |
+          set -euxo pipefail
+          git config user.name "boostwire-scaffold"
+          git config user.email "scaffold@users.noreply.github.com"
+          git checkout -b "generated/scaffold-${{ github.run_id }}"
+          git add -A
+          git commit -m "chore(scaffold): Next.js ${{ inputs.next_version }} baseline authored by create-next-app on CI"
+          git push origin HEAD
