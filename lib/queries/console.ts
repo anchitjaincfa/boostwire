@@ -186,10 +186,29 @@ export async function loadEvaluationInputs(
        where v.license_term_id = lt.id order by v.version_no desc limit 1
     ) ltv on true
     join advertiser_destination ad on ad.id = lt.destination_id
+    -- CARTESIAN PRODUCT GUARD. This join was previously `oa.tenant_id = la.tenant_id`, which paired
+    -- EVERY licensed asset with EVERY observed ad in the tenant. One real ad then produced a false
+    -- lineage or wrong-account incident against every other asset. An observed ad belongs to the
+    -- asset its creative actually derives from, and to nothing else.
+    left join creative_version cv on cv.licensed_asset_id = la.id
+    left join observed_ad oa on oa.creative_version_id = cv.id and oa.tenant_id = la.tenant_id
     left join authorization_grant ag on ag.license_term_id = lt.id
-    left join observed_ad oa on oa.tenant_id = la.tenant_id
-    left join creative_version cv on cv.id = oa.creative_version_id
-    left join winddown_task wt on wt.license_term_id = lt.id and wt.closed_at is null
+      -- Grants are many-to-one per term; take the newest non-revoked one deterministically rather
+      -- than whichever row the planner happened to return first.
+      and ag.id = (
+        select ag2.id from authorization_grant ag2
+         where ag2.license_term_id = lt.id
+         order by (ag2.platform_revoked_at is null) desc, ag2.created_at desc
+         limit 1
+      )
+    -- Include CLOSED wind-down tasks too: historical replay needs the proof that was submitted,
+    -- and filtering to open tasks made submitted deletion evidence vanish.
+    left join lateral (
+      select * from winddown_task w
+       where w.license_term_id = lt.id
+       order by (w.closed_at is null) desc, w.due_at desc
+       limit 1
+    ) wt on true
     where la.tenant_id = ${tenantId}
       and (${assetIds.length === 0} or la.id = any(${sql.array(assetIds as string[])}::uuid[]))
       and oa.id is not null

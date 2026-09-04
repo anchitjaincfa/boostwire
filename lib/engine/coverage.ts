@@ -285,8 +285,18 @@ export function evaluateCoverage(input: EvaluationInput, asOf: DemoInstant): Cov
 
   // ---- 5. the ad is in a NAMED account -----------------------------------
   {
-    const named = input.destination.adAccountIds.includes(input.observedAd.adAccountId);
-    const advControl = input.compiledControls.find((c) => c.constraint.k === 'advertiser');
+    const advControl = input.compiledControls.find(
+      (c): c is CompiledControl & { constraint: Extract<CompiledControl['constraint'], { k: 'advertiser' }> } =>
+        c.constraint.k === 'advertiser',
+    );
+    // The ACCEPTED control is the authority, not `advertiser_destination.ad_account_ids`. That row
+    // is mutable: anyone could add an account to it afterwards and an ad in the new account would
+    // silently pass, even though the creator never agreed to it. Fall back to the destination row
+    // only when no advertiser control was compiled.
+    const permittedAccounts = advControl
+      ? advControl.constraint.adAccountIds
+      : input.destination.adAccountIds;
+    const named = permittedAccounts.includes(input.observedAd.adAccountId);
     edges.push({
       id: edgeId(N.dest, N.delivery, 'ad_runs_in_named_account'),
       from: N.dest, to: N.delivery, predicate: 'ad_runs_in_named_account',
@@ -295,8 +305,8 @@ export function evaluateCoverage(input: EvaluationInput, asOf: DemoInstant): Cov
       evidenceRefs: [], claimKeys: ['authorization.destination_ad_account'],
       sourceClauseId: advControl?.sourceClauseVersionId ?? null,
       explain: named
-        ? `Ad account ${input.observedAd.adAccountId} is named on the licence.`
-        : `Ad account ${input.observedAd.adAccountId} is NOT named on the licence. The authorization was redeemed in an account the creator never agreed to.`,
+        ? `Ad account ${input.observedAd.adAccountId} is named on the accepted licence terms.`
+        : `Ad account ${input.observedAd.adAccountId} is NOT named on the ACCEPTED terms (${permittedAccounts.join(', ') || 'none'}). The authorization was redeemed in an account the creator never agreed to.`,
     });
   }
 
@@ -430,6 +440,40 @@ export function evaluateCoverage(input: EvaluationInput, asOf: DemoInstant): Cov
           : input.observedAd.status === 'paused'
             ? 'The licence has ended and this ad is PAUSED, not deleted. A paused ad can be restarted, and the platform will not let the authorization be deleted while any consuming ad still exists.'
             : 'The licence has ended and this ad is still active with no proof of stop.',
+      });
+    }
+  }
+
+  // ---- 12. EXHAUSTIVE: every accepted control must be evaluated ------------
+  // Codex: "Terms contain placement, landing-page/CTA, claims, or exclusivity controls, the engine
+  // has no corresponding evaluation branch, and with the remaining edges satisfied the verdict
+  // becomes `covered`." An accepted obligation that nothing checks must never read as proof.
+  {
+    const evaluated = new Set(['time', 'advertiser', 'edit', 'spend', 'geo']);
+    for (const c of input.compiledControls) {
+      if (evaluated.has(c.constraint.k)) continue;
+      edges.push({
+        id: edgeId(N.control(c.obligationInstanceId), N.delivery, `control_evaluated:${c.constraint.k}`),
+        from: N.control(c.obligationInstanceId), to: N.delivery,
+        predicate: `control_evaluated:${c.constraint.k}`,
+        state: 'unproven',
+        reasonCodes: ['no_evidence'],
+        evidenceRefs: [], claimKeys: [],
+        sourceClauseId: c.sourceClauseVersionId,
+        explain: `Clause ${c.sourceClauseNumber} imposes a ${c.constraint.k} obligation that Boostwire has no evidence source for, so compliance with it cannot be established. Unevaluated is UNPROVEN, never covered.`,
+      });
+    }
+    // A geo control with no observed geography is likewise unproven, not omitted.
+    const geoControl = input.compiledControls.find((c) => c.constraint.k === 'geo');
+    if (geoControl && input.observedAd.geo.length === 0) {
+      edges.push({
+        id: edgeId(N.control(geoControl.obligationInstanceId), N.delivery, 'geo_within_scope'),
+        from: N.control(geoControl.obligationInstanceId), to: N.delivery, predicate: 'geo_within_scope',
+        state: 'unproven',
+        reasonCodes: ['no_evidence'],
+        evidenceRefs: [], claimKeys: [],
+        sourceClauseId: geoControl.sourceClauseVersionId,
+        explain: `Clause ${geoControl.sourceClauseNumber} limits the licensed territory, and no delivery geography has been reported. Absence of data is not compliance.`,
       });
     }
   }

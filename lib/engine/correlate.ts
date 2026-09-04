@@ -19,7 +19,7 @@ import {
   fingerprint,
   type FingerprintInput,
 } from '@/lib/contract/incident';
-import type { CoverageEdge, CoverageGraph } from '@/lib/contract/coverage';
+import type { CoverageEdge, CoverageGraph, ReasonCode } from '@/lib/contract/coverage';
 import type { DemoInstant } from '@/lib/contract/clock';
 import { resolveWindow } from '@/lib/contract/time';
 import type { EvaluationInput } from './coverage';
@@ -35,20 +35,71 @@ export interface CorrelatedIncident {
   findings: Omit<IncidentFinding, 'id' | 'incidentId'>[];
 }
 
-/** Which root cause does a failing predicate belong to? */
-const PREDICATE_ROOT_CAUSE: Record<string, RootCauseCode> = {
-  term_accepted_by_both_parties: 'LICENSE_TERM_ENDED',
-  contract_not_terminated: 'LICENSE_TERMINATED',
-  delivery_within_licence_window: 'LICENSE_TERM_ENDED',
-  delivery_within_authorization_window: 'AUTHORIZATION_WINDOW_CONFLICT',
-  ad_runs_in_named_account: 'WRONG_ACCOUNT_REDEMPTION',
-  creative_derives_from_licensed_asset: 'ASSET_LINEAGE_MISMATCH',
-  edits_within_scope: 'EDIT_OUTSIDE_SCOPE',
-  spend_within_cap: 'SPEND_CAP_EXCEEDED',
-  geo_within_scope: 'GEO_OUT_OF_SCOPE',
-  grant_not_broader_than_licence: 'AUTHORIZATION_BROADER_THAN_LICENSE',
-  consuming_ads_provably_stopped: 'STOP_PROOF_MISSING',
-};
+/**
+ * Which root cause does a failing predicate belong to?
+ *
+ * The predicate NAME alone is not enough, and reading it that way produced wrong incidents: a
+ * platform-revoked grant was filed as an "authorization window conflict", delivery BEFORE the
+ * licence started was filed as "licence ended", and a term accepted by only one party was also
+ * filed as "licence ended". The operator then gets the wrong title, the wrong remediation scope and
+ * the wrong runbook. So the reason codes and the boundary DIRECTION disambiguate.
+ */
+function rootCauseFor(edge: CoverageEdge, input: EvaluationInput, asOf: DemoInstant): RootCauseCode {
+  const has = (r: ReasonCode) => edge.reasonCodes.includes(r);
+
+  switch (edge.predicate) {
+    case 'term_accepted_by_both_parties':
+      // Nothing to do with expiry: the agreement was never properly formed.
+      return 'LICENSE_NOT_YET_STARTED';
+    case 'contract_not_terminated':
+      return 'LICENSE_TERMINATED';
+    case 'delivery_within_licence_window': {
+      // Before the start and after the end are different problems with different remedies.
+      const end = boundaryMs(input);
+      const first = input.observedAd.firstDeliveredAt;
+      if (end !== null && first !== null && Date.parse(first) < startBoundaryMs(input)) {
+        return 'LICENSE_NOT_YET_STARTED';
+      }
+      return 'LICENSE_TERM_ENDED';
+    }
+    case 'delivery_within_authorization_window':
+      if (has('platform_revoked')) return 'AUTHORIZATION_REVOKED';
+      if (has('evidence_stale') && input.observedAd.status === 'active') {
+        return 'EVIDENCE_STALE_FOR_ACTIVE_FLIGHT';
+      }
+      return 'AUTHORIZATION_WINDOW_CONFLICT';
+    case 'ad_runs_in_named_account':
+      return 'WRONG_ACCOUNT_REDEMPTION';
+    case 'creative_derives_from_licensed_asset':
+      return 'ASSET_LINEAGE_MISMATCH';
+    case 'edits_within_scope':
+      return 'EDIT_OUTSIDE_SCOPE';
+    case 'spend_within_cap':
+      return 'SPEND_CAP_EXCEEDED';
+    case 'geo_within_scope':
+      return 'GEO_OUT_OF_SCOPE';
+    case 'grant_not_broader_than_licence':
+      return 'AUTHORIZATION_BROADER_THAN_LICENSE';
+    case 'consuming_ads_provably_stopped':
+      return 'STOP_PROOF_MISSING';
+    default:
+      // An unevaluated accepted control (`control_evaluated:*`) lands here.
+      return 'UNKNOWN_AD_CONSUMING_ASSET';
+  }
+}
+
+function startBoundaryMs(input: EvaluationInput): number {
+  try {
+    return resolveWindow({
+      start: input.licenseTermVersion.windowStart,
+      end: input.licenseTermVersion.windowEnd,
+      endInclusive: input.licenseTermVersion.endInclusive,
+      timezone: input.licenseTermVersion.controllingTimezone,
+    }).startMs;
+  } catch {
+    return Number.NEGATIVE_INFINITY;
+  }
+}
 
 /**
  * Scope resolution — the heart of dedupe.
@@ -239,7 +290,7 @@ export function correlate(
   const byFingerprint = new Map<string, { root: RootCauseCode; edges: CoverageEdge[]; fpi: FingerprintInput }>();
 
   for (const edge of failing) {
-    const root = PREDICATE_ROOT_CAUSE[edge.predicate] ?? 'UNKNOWN_AD_CONSUMING_ASSET';
+    const root = rootCauseFor(edge, input, asOf);
     const fpi: FingerprintInput = {
       fingerprintVersion: FINGERPRINT_VERSION,
       tenantId: input.tenantId,
@@ -290,6 +341,7 @@ function titleFor(root: RootCauseCode, input: EvaluationInput): string {
   const asset = input.licensedAssetLabel;
   switch (root) {
     case 'LICENSE_TERM_ENDED': return `Licence ended — ads may still be consuming “${asset}”`;
+    case 'LICENSE_NOT_YET_STARTED': return `Licence not in force — “${asset}”`;
     case 'LICENSE_TERMINATED': return `Contract terminated — “${asset}”`;
     case 'AUTHORIZATION_WINDOW_CONFLICT': return `Authorization window disputed — “${asset}”`;
     case 'AUTHORIZATION_REVOKED': return `Platform authorization revoked — “${asset}”`;

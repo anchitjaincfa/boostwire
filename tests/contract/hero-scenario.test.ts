@@ -472,3 +472,100 @@ describe('two signatures on two different documents are not an agreement', () =>
     expect(edge.reasonCodes).toContain('one_sided_only');
   });
 });
+
+describe('an obligation nothing checks must never read as covered', () => {
+  // Found by an adversarial review: accepted terms can carry placement, landing-page/CTA, claims or
+  // exclusivity controls that the engine has no evaluator for. With every other edge satisfied the
+  // verdict became `covered` — the system asserting compliance with a rule it never examined.
+  const withClaims = () =>
+    baseInput({
+      compiledControls: compile(TERM_ID, [
+        { constraint: { k: 'time', start: '2026-09-01', end: '2026-09-30', inclusive: true, tz: 'America/Los_Angeles' } as Constraint, clause: TIME_CLAUSE },
+        { constraint: { k: 'advertiser', legalEntity: 'Northwind Provisions LLC', businessCenterId: 'BC-90210', adAccountIds: ['7001'] } as Constraint, clause: ADV_CLAUSE },
+        { constraint: { k: 'claims', forbidden: ['health'] } as Constraint, clause: clause('6.1', 'No health claims.') },
+      ]),
+      attestations: [
+        attestation({ id: 'c1', attestingParty: 'creator', claimKey: 'authorization.window_start',
+          normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-09T00:00:00.000Z' }),
+        attestation({ id: 'c2', attestingParty: 'buyer', claimKey: 'authorization.window_start',
+          normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-09T00:00:00.000Z' }),
+        attestation({ id: 'c3', attestingParty: 'creator', claimKey: 'authorization.window_end',
+          normalizedValue: '2026-09-30T00:00:00.000Z', observedAt: '2026-09-09T00:00:00.000Z' }),
+        attestation({ id: 'c4', attestingParty: 'buyer', claimKey: 'authorization.window_end',
+          normalizedValue: '2026-09-30T00:00:00.000Z', observedAt: '2026-09-09T00:00:00.000Z' }),
+      ],
+    });
+
+  it('emits an unproven edge for an accepted control with no evaluator', () => {
+    const graph = evaluateCoverage(withClaims(), at('2026-09-10T12:00:00.000Z'));
+    const edge = graph.edges.find((e) => e.predicate === 'control_evaluated:claims')!;
+    expect(edge).toBeDefined();
+    expect(edge.state).toBe('unproven');
+    expect(graph.verdict).not.toBe('covered');
+  });
+
+  it('a geo control with no observed geography is unproven, not omitted', () => {
+    const input = baseInput({
+      compiledControls: compile(TERM_ID, [
+        { constraint: { k: 'geo', allow: ['US'], deny: [] } as Constraint, clause: clause('5.1', 'US only.') },
+      ]),
+      observedAd: { ...baseInput().observedAd, geo: [] },
+    });
+    const edge = evaluateCoverage(input, at('2026-09-10T12:00:00.000Z')).edges.find(
+      (e) => e.predicate === 'geo_within_scope',
+    )!;
+    expect(edge.state).toBe('unproven');
+  });
+});
+
+describe('the accepted control outranks the mutable destination row', () => {
+  it('an account added to advertiser_destination later does NOT become permitted', () => {
+    const input = baseInput({
+      // The accepted terms named only 7001; someone has since added 7999 to the destination row.
+      destination: { ...baseInput().destination, adAccountIds: ['7001', '7999'] },
+      observedAd: { ...baseInput().observedAd, adAccountId: '7999' },
+    });
+    const edge = evaluateCoverage(input, at('2026-09-10T12:00:00.000Z')).edges.find(
+      (e) => e.predicate === 'ad_runs_in_named_account',
+    )!;
+    expect(edge.state).toBe('broken');
+    expect(edge.reasonCodes).toContain('destination_mismatch');
+  });
+});
+
+describe('root cause reflects what actually happened', () => {
+  const corroborated = [
+    attestation({ id: 'r1', attestingParty: 'creator', claimKey: 'authorization.window_start',
+      normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
+    attestation({ id: 'r2', attestingParty: 'buyer', claimKey: 'authorization.window_start',
+      normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
+    attestation({ id: 'r3', attestingParty: 'creator', claimKey: 'authorization.window_end',
+      normalizedValue: '2026-09-30T00:00:00.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
+    attestation({ id: 'r4', attestingParty: 'buyer', claimKey: 'authorization.window_end',
+      normalizedValue: '2026-09-30T00:00:00.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
+  ];
+
+  it('a revoked grant is AUTHORIZATION_REVOKED, not a window conflict', () => {
+    const asOf = at('2026-09-15T12:00:00.000Z');
+    const input = baseInput({
+      authorization: { id: AUTH_ID, method: 'spark_code', platformRevokedAt: '2026-09-12T00:00:00.000Z' },
+      attestations: corroborated,
+    });
+    const incidents = correlate(evaluateCoverage(input, asOf), input, asOf);
+    expect(incidents.map((i) => i.rootCauseCode)).toContain('AUTHORIZATION_REVOKED');
+    expect(incidents.map((i) => i.rootCauseCode)).not.toContain('AUTHORIZATION_WINDOW_CONFLICT');
+  });
+
+  it('a one-sided acceptance is not reported as an ended licence', () => {
+    const asOf = at('2026-09-10T12:00:00.000Z');
+    const input = baseInput({
+      licenseTermVersion: {
+        ...baseInput().licenseTermVersion,
+        acceptedByBuyer: false, acceptanceHashBuyer: null,
+      },
+      attestations: corroborated,
+    });
+    const incidents = correlate(evaluateCoverage(input, asOf), input, asOf);
+    expect(incidents.map((i) => i.rootCauseCode)).toContain('LICENSE_NOT_YET_STARTED');
+  });
+});
