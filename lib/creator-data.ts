@@ -16,6 +16,7 @@ import type { Sql } from 'postgres';
 import type { Attestation, ClaimKey } from '@/lib/contract/attestation';
 import type { Constraint } from '@/lib/contract/constraints';
 import { readJsonb, jsonbParam } from '@/lib/db';
+import { encryptCredential, CREDENTIAL_KEY_VERSION_CURRENT } from '@/lib/credential-crypto';
 
 export interface CreatorOfferView {
   offerId: string;
@@ -254,6 +255,15 @@ export async function recordCreatorAcceptance(
   `;
 }
 
+/**
+ * Writes an authorization grant. When a credential is supplied, it is ALWAYS encrypted via
+ * `lib/credential-crypto.ts` (real AES-256-GCM) before it touches the database — an adversarial
+ * review found this used to write `Buffer.from(code, 'utf8')` directly into a column named
+ * `credential_ciphertext`, which was plaintext in every way that mattered. If `CREDENTIAL_KEY` is
+ * not configured, `encryptCredential` throws `CredentialEncryptionNotConfiguredError` and this
+ * function propagates it rather than falling back to storing the raw bytes — callers must treat
+ * that as a failed write, not a degraded-but-successful one.
+ */
 export async function recordAuthorizationGrant(
   sql: Sql,
   input: {
@@ -263,14 +273,12 @@ export async function recordAuthorizationGrant(
     credential: string | null;
   },
 ): Promise<string> {
-  // Demo-scale "encryption at rest": the raw UTF-8 bytes of the code, stored as bytea. Production
-  // would run these through a real envelope-encryption step before this insert.
-  const credentialBytes = input.credential === null ? null : Buffer.from(input.credential, 'utf8');
+  const credentialBytes = input.credential === null ? null : encryptCredential(input.credential);
   const [row] = await sql<{ id: string }[]>`
     insert into authorization_grant (tenant_id, license_term_id, method, credential_ciphertext, credential_key_version)
     values (
       ${input.tenantId}, ${input.licenseTermId}, ${input.method},
-      ${credentialBytes}, ${credentialBytes === null ? null : 1}
+      ${credentialBytes}, ${credentialBytes === null ? null : CREDENTIAL_KEY_VERSION_CURRENT}
     )
     returning id
   `;

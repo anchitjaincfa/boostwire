@@ -30,6 +30,12 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
     if (!handoff) {
       return new NextResponse('Handoff not found.', { status: 404, headers: CREDENTIAL_ROUTE_HEADERS });
     }
+    if (handoff.destinationMismatch) {
+      return new NextResponse('Data-integrity error on this handoff — contact your desk before continuing.', {
+        status: 409,
+        headers: { ...CREDENTIAL_ROUTE_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
 
     const isMember = await isDestinationMember(sql, record.session.userId, handoff.destinationId);
     if (!isMember) {

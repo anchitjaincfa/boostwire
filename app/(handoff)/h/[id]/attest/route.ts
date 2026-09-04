@@ -43,6 +43,12 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
 
     const handoff = await loadHandoff(sql, id);
     if (!handoff) return NextResponse.json({ ok: false, error: 'Handoff not found.' }, { status: 404 });
+    if (handoff.destinationMismatch) {
+      return NextResponse.json(
+        { ok: false, error: 'Data-integrity error on this handoff — contact your desk before continuing.' },
+        { status: 409 },
+      );
+    }
     if (!handoff.authorizationId) {
       return NextResponse.json({ ok: false, error: 'No authorization exists yet for this handoff.' }, { status: 409 });
     }

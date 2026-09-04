@@ -10,6 +10,7 @@ import { getSql } from '@/lib/db';
 import { getSession } from '@/lib/session';
 import { requireCreatorOffer, recordAuthorizationGrant, writeCreatorWindowAttestation } from '@/lib/creator-data';
 import { getDemoNow } from '@/lib/clock-server';
+import { CredentialEncryptionNotConfiguredError } from '@/lib/credential-crypto';
 
 const Body = z.object({
   method: z.enum(['spark_code', 'video_request', 'account_level', 'off_platform', 'direct_sync']),
@@ -70,7 +71,13 @@ export async function POST(request: Request) {
     });
 
     return NextResponse.json({ ok: true });
-  } catch {
+  } catch (err) {
+    if (err instanceof CredentialEncryptionNotConfiguredError) {
+      return NextResponse.json(
+        { ok: false, error: 'Credential encryption is not configured on this deployment — nothing was stored. Contact an operator.' },
+        { status: 503 },
+      );
+    }
     return NextResponse.json({ ok: false, error: 'Boostwire could not reach its database. Try again shortly.' }, { status: 503 });
   }
 }

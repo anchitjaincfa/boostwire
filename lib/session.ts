@@ -39,6 +39,8 @@ export interface SessionRecord {
   id: string;
   session: Session;
   stepUpVerifiedAt: WallInstant | null;
+  /** Which handoff the current step-up challenge (if any) was minted for. See `isStepUpFresh`. */
+  stepUpHandoffId: string | null;
   email: string;
   displayName: string;
 }
@@ -94,10 +96,11 @@ export async function getSession(sql: Sql): Promise<SessionRecord | null> {
         display_name: string;
         expires_at: string;
         step_up_at: string | null;
+        step_up_handoff_id: string | null;
       }[]
     >`
       select s.id, s.tenant_id, s.user_id, u.role, u.email, u.display_name,
-             s.expires_at, s.step_up_at
+             s.expires_at, s.step_up_at, s.step_up_handoff_id
         from session s
         join app_user u on u.id = s.user_id
        where s.token_hash = ${tokenHash}
@@ -113,6 +116,7 @@ export async function getSession(sql: Sql): Promise<SessionRecord | null> {
         expiresAt: asWall(row.expires_at),
       },
       stepUpVerifiedAt: row.step_up_at ? asWall(row.step_up_at) : null,
+      stepUpHandoffId: row.step_up_handoff_id,
       email: row.email,
       displayName: row.display_name,
     };
@@ -145,21 +149,30 @@ export async function destroySession(sql: Sql): Promise<void> {
 }
 
 /**
- * Records that the caller just re-proved their identity (password re-entry). This authorises ONE
- * credential reveal, not a session — `isStepUpFresh` below enforces the short `STEP_UP_TTL_MS`
- * window on the WALL clock.
+ * Records that the caller just re-proved their identity (password re-entry), SCOPED to one
+ * handoff. This authorises exactly one reveal, on exactly the handoff named here — not a session,
+ * and not "any reveal for the next three minutes" (an adversarial review found the earlier,
+ * session-wide version let one password re-entry authorise a reveal on ANY handoff the member
+ * happened to have access to during the freshness window).
  */
-export async function markStepUpVerified(sql: Sql, sessionId: string): Promise<WallInstant> {
+export async function markStepUpVerified(sql: Sql, sessionId: string, handoffId: string): Promise<WallInstant> {
   const now = systemWallClock.now();
-  await sql`update session set step_up_at = ${now} where id = ${sessionId}`;
+  await sql`update session set step_up_at = ${now}, step_up_handoff_id = ${handoffId} where id = ${sessionId}`;
   return now;
 }
 
+/** Freshness AND scope: a step-up minted for a different handoff never reads as fresh here. */
 export function isStepUpFresh(
   stepUpVerifiedAt: WallInstant | null,
+  stepUpHandoffId: string | null,
+  handoffId: string,
   now: WallInstant = systemWallClock.now(),
 ): boolean {
-  return stepUpVerifiedAt !== null && wallMs(now) - wallMs(stepUpVerifiedAt) <= STEP_UP_TTL_MS;
+  return (
+    stepUpVerifiedAt !== null &&
+    stepUpHandoffId === handoffId &&
+    wallMs(now) - wallMs(stepUpVerifiedAt) <= STEP_UP_TTL_MS
+  );
 }
 
 export const STEP_UP_TTL_SECONDS = Math.round(STEP_UP_TTL_MS / 1000);
@@ -232,12 +245,32 @@ export async function consumeMagicLink(
 }
 
 /**
- * Clear the step-up marker so the challenge authorises exactly ONE reveal.
+ * Atomically checks AND consumes a step-up challenge for exactly one (session, handoff) pair.
  *
- * Uses the WALL clock domain (sessions never move with the demo clock). Called immediately after a
- * successful reveal: a second reveal must re-authenticate rather than ride the same three-minute
- * window.
+ * This is a single `UPDATE ... WHERE ... RETURNING` — the check and the single-use consumption are
+ * the same statement, so there is no window between "is this fresh?" and "clear it" for a second
+ * concurrent reveal request to slip through. Call this with a transaction-scoped `sql` (from
+ * `sql.begin()`) so it participates in the same transaction that fetches the credential — per the
+ * adversarial review, a step-up that is merely *read* and cleared afterward in a second statement
+ * leaves a race window; consuming it as the gate itself removes that window.
+ *
+ * Returns `true` only if a fresh, unconsumed challenge scoped to `handoffId` existed and was just
+ * cleared. Uses the WALL clock domain — sessions never move with the demo clock.
  */
-export async function consumeStepUp(sql: Sql, userId: string): Promise<void> {
-  await sql`update session set step_up_at = null where user_id = ${userId}`;
+export async function consumeStepUp(
+  sql: Sql,
+  input: { sessionId: string; handoffId: string },
+  now: WallInstant = systemWallClock.now(),
+): Promise<boolean> {
+  const cutoff = new Date(wallMs(now) - STEP_UP_TTL_MS).toISOString();
+  const rows = await sql<{ id: string }[]>`
+    update session
+       set step_up_at = null, step_up_handoff_id = null
+     where id = ${input.sessionId}
+       and step_up_handoff_id = ${input.handoffId}
+       and step_up_at is not null
+       and step_up_at >= ${cutoff}
+    returning id
+  `;
+  return rows.length > 0;
 }

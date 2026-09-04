@@ -1,29 +1,39 @@
 "use client";
 
 import { useState } from "react";
-import { KeyRound, ShieldCheck, ShieldAlert, Copy, Check, Upload } from "lucide-react";
+import { KeyRound, ShieldCheck, ShieldAlert, Copy, Check, Upload, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Callout } from "@/components/ui/Callout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 
+export interface DestinationMemberOption {
+  userId: string;
+  email: string;
+  displayName: string;
+}
+
 // ---------------------------------------------------------------------------
 // Sign-in gate — shown when there is no session at all.
+//
+// NOT a general sign-in form: it can only mint a link for one of the destination's own already-
+// enrolled members, listed here by the server (`loadDestinationMembers`), never for an arbitrary
+// typed email. See app/(handoff)/h/[id]/login/route.ts for why.
 // ---------------------------------------------------------------------------
-export function SignInGate({ handoffId }: { handoffId: string }) {
-  const [email, setEmail] = useState("");
+export function SignInGate({ handoffId, members }: { handoffId: string; members: DestinationMemberOption[] }) {
+  const [selected, setSelected] = useState<string | null>(null);
   const [stage, setStage] = useState<"idle" | "sending" | "sent" | "error">("idle");
   const [message, setMessage] = useState<string | null>(null);
   const [demoLink, setDemoLink] = useState<string | null>(null);
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  async function chooseIdentity(userId: string) {
+    setSelected(userId);
     setStage("sending");
     setMessage(null);
     try {
       const res = await fetch(`/h/${handoffId}/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ userId }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -45,28 +55,44 @@ export function SignInGate({ handoffId }: { handoffId: string }) {
       <CardHeader>
         <CardTitle>Sign in to view this handoff</CardTitle>
         <p className="mt-1.5 text-sm leading-6 text-fg-muted">
-          This page is authenticated and bound to one advertiser destination. Sign in with the email your desk
-          contact enrolled — forwarding this URL to someone else does not grant them access.
+          This page is authenticated and bound to one advertiser destination — forwarding this URL to someone
+          not enrolled on it grants them nothing.
         </p>
       </CardHeader>
       <CardContent>
-        <form onSubmit={submit} className="flex flex-col gap-3">
-          <label className="text-sm font-medium text-fg" htmlFor="handoff-email">
-            Work email
-          </label>
-          <input
-            id="handoff-email"
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="h-10 rounded-control border border-border-strong bg-bg px-3 text-sm text-fg outline-none focus-visible:border-accent"
-            placeholder="you@advertiser.com"
-          />
-          <Button type="submit" disabled={stage === "sending"}>
-            {stage === "sending" ? "Sending…" : "Send sign-in link"}
-          </Button>
-        </form>
+        {members.length === 0 ? (
+          <Callout tone="warning" title="No members enrolled">
+            Nobody is enrolled on this handoff&apos;s destination yet. Ask your Boostwire desk contact to add
+            you as a destination member first.
+          </Callout>
+        ) : (
+          <>
+            <p className="mb-3 rounded-control border border-warning/40 bg-warning-soft px-3 py-2 text-xs leading-5 text-fg">
+              <strong className="font-semibold">Demo identity switcher.</strong> This stands in for an emailed
+              sign-in link. It only works for identities already enrolled on this destination, and only inside
+              the demo tenant — it is not a general sign-in mechanism.
+            </p>
+            <div className="flex flex-col gap-2">
+              {members.map((m) => (
+                <Button
+                  key={m.userId}
+                  type="button"
+                  variant="secondary"
+                  className="justify-start"
+                  disabled={stage === "sending"}
+                  onClick={() => void chooseIdentity(m.userId)}
+                >
+                  <UserRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="flex flex-col items-start">
+                    <span>{m.displayName}</span>
+                    <span className="text-xs font-normal text-fg-subtle">{m.email}</span>
+                  </span>
+                  {stage === "sending" && selected === m.userId ? <span className="ml-auto text-xs">Sending…</span> : null}
+                </Button>
+              ))}
+            </div>
+          </>
+        )}
 
         {stage === "error" && message ? (
           <Callout tone="danger" className="mt-4" title="Couldn't sign you in">

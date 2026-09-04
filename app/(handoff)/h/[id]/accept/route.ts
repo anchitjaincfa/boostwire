@@ -11,7 +11,7 @@ import { getSql } from '@/lib/db';
 import { getSession } from '@/lib/session';
 import { isDestinationMember } from '@/lib/auth';
 import { loadHandoff, recordAcceptance } from '@/lib/handoff-data';
-import { computeContentHash } from '@/lib/terms-hash';
+import { computeCanonicalContentHash } from '@/lib/terms-hash';
 
 const Body = z.object({ typedName: z.string().trim().min(2).max(200) });
 
@@ -34,6 +34,17 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const handoff = await loadHandoff(sql, id);
     if (!handoff) return NextResponse.json({ ok: false, error: 'Handoff not found.' }, { status: 404 });
 
+    if (handoff.destinationMismatch) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'This handoff has a data-integrity problem — its destination does not match its licence term\'s destination. Nothing can be accepted until this is fixed.',
+        },
+        { status: 409 },
+      );
+    }
+
     const isMember = await isDestinationMember(sql, record.session.userId, handoff.destinationId);
     if (!isMember) {
       return NextResponse.json(
@@ -49,18 +60,13 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       );
     }
 
-    const controls = await sql<{ constraint_json: unknown }[]>`
-      select constraint_json from compiled_control where license_term_version_id = ${handoff.licenseTermVersionId}
-    `;
-    const contentHash = computeContentHash({
-      licenseTermVersionId: handoff.licenseTermVersionId,
-      windowStart: handoff.windowStart,
-      windowEnd: handoff.windowEnd,
-      priceUsd: handoff.priceUsd,
-      destinationLegalEntity: handoff.destinationLegalEntity,
-      adAccountIds: handoff.adAccountIds,
-      compiledControls: controls.map((c) => c.constraint_json),
-    });
+    // The ONE authoritative canonical-terms snapshot — see lib/terms-hash.ts. The buyer route must
+    // never assemble its own view of "the terms"; that is exactly the bug that made the creator's
+    // and buyer's hashes diverge by construction.
+    const contentHash = await computeCanonicalContentHash(sql, handoff.licenseTermVersionId);
+    if (!contentHash) {
+      return NextResponse.json({ ok: false, error: 'Licence terms could not be loaded for this handoff.' }, { status: 409 });
+    }
 
     await recordAcceptance(sql, {
       tenantId: handoff.tenantId,

@@ -17,6 +17,7 @@ import {
 } from '@/lib/queries/serializers';
 import type { Attestation, ClaimKey } from '@/lib/contract/attestation';
 import { readJsonb, jsonbParam } from '@/lib/db';
+import { decryptCredential, type DecryptedCredential } from '@/lib/credential-crypto';
 
 export type HandoffState = 'issued' | 'revealed' | 'awaiting_verification' | 'import_verified' | 'revoked';
 
@@ -27,7 +28,16 @@ export interface HandoffView {
   licenseTermId: string;
   licenseTermVersionId: string | null;
   licensedAssetId: string;
+  /** `handoff.destination_id` — used for membership checks and FK writes. */
   destinationId: string;
+  /**
+   * TRUE when `handoff.destination_id <> license_term.destination_id`. An adversarial review found
+   * that nothing previously enforced these match: membership was checked against the handoff's
+   * destination while the authorization was loaded through the licence term's destination, so a
+   * member of destination B could receive destination A's credential if the two ever disagreed.
+   * Every caller MUST refuse outright when this is true — never pick one side and proceed.
+   */
+  destinationMismatch: boolean;
   destinationLegalEntity: string;
   businessCenterId: string;
   adAccountIds: string[];
@@ -49,34 +59,61 @@ export interface HandoffView {
   priceUsd: number | null;
   creatorAccepted: boolean;
   buyerAccepted: boolean;
+  acceptanceHashCreator: string | null;
+  acceptanceHashBuyer: string | null;
   importVerifiedAt: string | null;
 }
 
+/**
+ * THE single authoritative load for the handoff surface. Everything — membership, the
+ * authorization, the destination shown, the ad accounts — comes out of ONE query so nothing
+ * downstream can accidentally mix a field sourced from `handoff.destination_id` with one sourced
+ * from `license_term.destination_id`. `destinationMismatch` surfaces the case where those two
+ * disagree (a data-integrity problem, not a "which one is right" question) so callers can refuse
+ * outright rather than silently picking a side.
+ *
+ * The authorization is bound deterministically: `authorization_grant` is many-to-one against a
+ * licence term (a corrected/replaced code inserts a NEW row), so this prefers the newest
+ * NON-REVOKED grant, falling back to the newest grant if every one has been revoked (so revocation
+ * still surfaces via `platformRevokedAt` rather than silently disappearing).
+ */
 export async function loadHandoff(sql: Sql, handoffId: string): Promise<HandoffView | null> {
   const projection = handoffProjection();
   const rows = await sql<Record<string, unknown>[]>`
     select h.id as handoff_id, h.tenant_id as handoff_tenant_id, h.state as handoff_state,
            h.license_term_id as handoff_license_term_id, h.destination_id as handoff_destination_id,
            h.import_verified_at,
+           lt.destination_id as license_term_destination_id,
            ${sql.unsafe(projection)},
            la.id as licensed_asset_id,
            ltv.id as license_term_version_id,
            coalesce((select count(*)::int from acceptance_record ar
                       where ar.license_term_version_id = ltv.id and ar.party = 'creator'), 0) as creator_accepted,
            coalesce((select count(*)::int from acceptance_record ar
-                      where ar.license_term_version_id = ltv.id and ar.party = 'buyer'), 0) as buyer_accepted
+                      where ar.license_term_version_id = ltv.id and ar.party = 'buyer'), 0) as buyer_accepted,
+           (select content_hash from acceptance_record
+             where license_term_version_id = ltv.id and party = 'creator' limit 1) as creator_hash,
+           (select content_hash from acceptance_record
+             where license_term_version_id = ltv.id and party = 'buyer' limit 1) as buyer_hash
       from handoff h
       join license_term lt on lt.id = h.license_term_id
       join licensed_asset la on la.id = lt.licensed_asset_id
       join creator c on c.id = la.creator_id
-      join advertiser_destination ad on ad.id = h.destination_id
+      -- The authoritative destination for the AUTHORIZATION is the licence term's destination, not
+      -- the handoff's — see `destinationMismatch` above for why both are still read out.
+      join advertiser_destination ad on ad.id = lt.destination_id
       left join lateral (
         select * from license_term_version v
          where v.license_term_id = lt.id
          order by v.version_no desc
          limit 1
       ) ltv on true
-      left join authorization_grant ag on ag.license_term_id = lt.id
+      left join lateral (
+        select * from authorization_grant g
+         where g.license_term_id = lt.id
+         order by (g.platform_revoked_at is null) desc, g.created_at desc
+         limit 1
+      ) ag on true
      where h.id = ${handoffId}
      limit 1
   `;
@@ -91,6 +128,7 @@ export async function loadHandoff(sql: Sql, handoffId: string): Promise<HandoffV
     licenseTermVersionId: r.license_term_version_id ? String(r.license_term_version_id) : null,
     licensedAssetId: String(r.licensed_asset_id),
     destinationId: String(r.handoff_destination_id),
+    destinationMismatch: String(r.handoff_destination_id) !== String(r.license_term_destination_id),
     destinationLegalEntity: String(r.legal_entity),
     businessCenterId: String(r.business_center_id),
     adAccountIds: (r.ad_account_ids as string[] | null) ?? [],
@@ -112,8 +150,31 @@ export async function loadHandoff(sql: Sql, handoffId: string): Promise<HandoffV
     priceUsd: r.price_usd === null || r.price_usd === undefined ? null : Number(r.price_usd),
     creatorAccepted: Number(r.creator_accepted) > 0,
     buyerAccepted: Number(r.buyer_accepted) > 0,
+    acceptanceHashCreator: r.creator_hash ? String(r.creator_hash) : null,
+    acceptanceHashBuyer: r.buyer_hash ? String(r.buyer_hash) : null,
     importVerifiedAt: toIso(r.import_verified_at),
   };
+}
+
+/**
+ * The real, seeded members of a destination — used ONLY to populate the demo identity switcher
+ * (`app/(handoff)/h/[id]/login/route.ts`) with a closed, server-verified list. Never accepts an
+ * arbitrary submitted email; the switcher can only ever mint a link for someone already on this
+ * list, scoped to the demo tenant.
+ */
+export async function loadDestinationMembers(
+  sql: Sql,
+  tenantId: string,
+  destinationId: string,
+): Promise<{ userId: string; email: string; displayName: string }[]> {
+  const rows = await sql<{ id: string; email: string; display_name: string }[]>`
+    select u.id, u.email, u.display_name
+      from destination_member dm
+      join app_user u on u.id = dm.user_id
+     where dm.destination_id = ${destinationId} and u.tenant_id = ${tenantId}
+     order by u.display_name asc
+  `;
+  return rows.map((r) => ({ userId: r.id, email: r.email, displayName: r.display_name }));
 }
 
 function toIso(v: unknown): string | null {
@@ -122,34 +183,35 @@ function toIso(v: unknown): string | null {
 }
 
 /**
- * Best-effort scope match against open SEV-0/SEV-1 incidents. `incident` does not carry a direct
- * foreign key to the licence/asset it concerns — that scoping lives inside `incident_finding.payload`,
- * written by the evaluator (`lib/orchestration/evaluator.ts`, owned elsewhere). Rather than guess at
- * undocumented payload keys, this does a conservative substring match for the license term or asset
- * id anywhere in the finding payload, tenant-scoped. It can occasionally over-match (a false
- * positive blocks a reveal that was actually fine) but must never under-match (silently allow a
- * reveal a SEV-0 should have blocked) — so when in doubt this errs toward blocking.
+ * Exact scope match against open SEV-0/SEV-1 incidents, using `incident.governed_subject_type` /
+ * `governed_subject_id` (`db/migrations/0005_incident_scope.sql`). Replaces an earlier
+ * `payload::text ilike '%uuid%'` text search that an adversarial review found silently matched
+ * NOTHING for seeded incidents — a false negative that let SEV-0 incidents through unblocked.
  *
- * ASSUMPTION TO VERIFY with whoever owns incident correlation: confirm the finding payload actually
- * contains `licenseTermId` / `licensedAssetId`, and replace this with an exact jsonb match once the
- * key names are confirmed.
+ * Matches on every subject type the reveal could plausibly be scoped by: the licensed asset, the
+ * authorization itself, and the destination. `licenseTermId` is deliberately NOT matched — it is
+ * not one of `governedSubjectType`'s valid values in `lib/contract/incident.ts`.
  */
 export async function loadBlockingIncidentSeverities(
   sql: Sql,
   tenantId: string,
-  licenseTermId: string,
-  licensedAssetId: string,
+  subjects: { licensedAssetId: string; authorizationId: string | null; destinationId: string },
 ): Promise<string[]> {
   try {
     const rows = await sql<{ severity: string }[]>`
       select distinct i.severity
         from incident i
-        join incident_finding f on f.incident_id = i.id
        where i.tenant_id = ${tenantId}
          and i.state <> 'resolved'
          and i.severity in ('SEV_0', 'SEV_1')
-         and (f.payload::text ilike ${'%' + licenseTermId + '%'}
-              or f.payload::text ilike ${'%' + licensedAssetId + '%'})
+         and (
+           (i.governed_subject_type = 'licensed_asset' and i.governed_subject_id = ${subjects.licensedAssetId})
+           or (i.governed_subject_type = 'destination' and i.governed_subject_id = ${subjects.destinationId})
+           or (
+             ${subjects.authorizationId !== null} and
+             i.governed_subject_type = 'authorization' and i.governed_subject_id = ${subjects.authorizationId}
+           )
+         )
     `;
     return rows.map((r) => r.severity);
   } catch {
@@ -177,11 +239,16 @@ export async function loadLicenceAcceptance(
  * The ONLY function in this codebase allowed to select `CREDENTIAL_COLUMN`. Call it from nowhere
  * but the reveal route, and never log, cache, or persist its return value anywhere but the
  * `credential_reveal` audit row (which records that a reveal happened, never the value itself).
+ *
+ * Decrypts via `lib/credential-crypto.ts` (real AES-256-GCM). Propagates
+ * `CredentialEncryptionNotConfiguredError` / `CredentialDecryptionError` rather than swallowing
+ * them — a reveal that cannot actually decrypt the stored value must fail loudly, never fall back
+ * to returning the raw bytes.
  */
 export async function fetchCredentialForReveal(
   sql: Sql,
   authorizationId: string,
-): Promise<string | null> {
+): Promise<DecryptedCredential | null> {
   const rows = await sql<{ credential: Buffer | null }[]>`
     select ${sql.unsafe(CREDENTIAL_COLUMN)} as credential
       from authorization_grant ag
@@ -190,10 +257,8 @@ export async function fetchCredentialForReveal(
   `;
   const raw = rows[0]?.credential ?? null;
   if (raw === null) return null;
-  // Demo seed data stores the literal DEMO-INVALID-... string as the credential bytes; production
-  // would decrypt here with a real key-management step. See final report: double-check this
-  // assumption with whoever seeds `authorization_grant.credential_ciphertext`.
-  return Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+  const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as unknown as string, 'hex');
+  return decryptCredential(bytes);
 }
 
 export async function recordCredentialReveal(
@@ -327,6 +392,42 @@ export async function markImportVerified(
 
 export async function markRevealed(sql: Sql, handoffId: string): Promise<void> {
   await sql`update handoff set state = 'revealed' where id = ${handoffId} and state = 'issued'`;
+}
+
+/**
+ * Freezes every handoff on a licence term (there should ordinarily be one, but this does not
+ * assume it) and enqueues re-evaluation — ATOMICALLY, in one transaction. An adversarial review
+ * found the creator's "request revocation" button only appended an `offer_event`: nothing actually
+ * stopped a reveal from proceeding while the request sat unread, and nothing scheduled the engine
+ * to notice. Setting `handoff.state = 'revoked'` here is what makes `authorizeReveal()`'s existing
+ * `handoff_revoked` denial actually fire — the freeze is a real Boostwire-internal fact (this
+ * specific handoff is frozen pending the creator's request), not an unearned claim that the
+ * platform itself has confirmed revocation.
+ *
+ * Runs inside its own transaction unless the caller already provides a transaction-scoped `sql`.
+ */
+export async function freezeHandoffsForLicenseTerm(
+  sql: Sql,
+  input: { tenantId: string; licenseTermId: string; licensedAssetId: string; evaluateAsOf: string; reason: string },
+): Promise<string[]> {
+  return sql.begin(async (tx) => {
+    const frozen = await tx<{ id: string }[]>`
+      update handoff
+         set state = 'revoked'
+       where license_term_id = ${input.licenseTermId} and state <> 'revoked'
+      returning id
+    `;
+    if (frozen.length > 0) {
+      await writeOutboxEvent(tx, {
+        tenantId: input.tenantId,
+        type: 'authorization.revoked',
+        scopeAssetIds: [input.licensedAssetId],
+        payload: { reason: input.reason, handoffIds: frozen.map((f) => f.id) },
+        evaluateAsOf: input.evaluateAsOf,
+      });
+    }
+    return frozen.map((f) => f.id);
+  });
 }
 
 export async function storeEvidenceArtifact(

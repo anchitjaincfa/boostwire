@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { getSql } from '@/lib/db';
 import { getSession } from '@/lib/session';
 import { requireCreatorOffer, acceptOffer, recordCreatorAcceptance } from '@/lib/creator-data';
-import { computeContentHash } from '@/lib/terms-hash';
+import { computeCanonicalContentHash } from '@/lib/terms-hash';
 
 const Body = z.object({ typedName: z.string().trim().min(2).max(200), acknowledged: z.literal(true) });
 
@@ -38,18 +38,14 @@ export async function POST(request: Request) {
       );
     }
 
-    const controls = await sql<{ constraint_json: unknown }[]>`
-      select constraint_json from compiled_control where license_term_version_id = ${context.offer.licenseTermVersionId}
-    `;
-    const contentHash = computeContentHash({
-      licenseTermVersionId: context.offer.licenseTermVersionId,
-      windowStart: context.offer.windowStart,
-      windowEnd: context.offer.windowEnd,
-      priceUsd: context.offer.brandPriceUsd ?? context.offer.creatorAskUsd,
-      destinationLegalEntity: context.offer.destinationLegalEntity,
-      adAccountIds: [],
-      compiledControls: controls.map((c) => c.constraint_json),
-    });
+    // The ONE authoritative canonical-terms snapshot — see lib/terms-hash.ts. This route used to
+    // build its own snapshot with `adAccountIds: []` while the buyer route used the real list, so
+    // the two content hashes could never match BY CONSTRUCTION and no deal could ever be accepted.
+    // Both routes now hash exactly what `loadCanonicalTerms` returns.
+    const contentHash = await computeCanonicalContentHash(sql, context.offer.licenseTermVersionId);
+    if (!contentHash) {
+      return NextResponse.json({ ok: false, error: 'Licence terms could not be loaded for this offer.' }, { status: 409 });
+    }
 
     await recordCreatorAcceptance(sql, {
       // The tenant id is not on CreatorOfferView; reuse the demo tenant via the acceptance route's

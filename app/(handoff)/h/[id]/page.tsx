@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { format } from "date-fns";
-import { AlertOctagon, Download, ShieldOff } from "lucide-react";
+import { AlertOctagon, Download, ShieldOff, TriangleAlert } from "lucide-react";
 import { Container } from "@/components/ui/Container";
 import { SectionHeading } from "@/components/ui/SectionHeading";
 import { Callout } from "@/components/ui/Callout";
@@ -18,7 +18,9 @@ import {
   loadBlockingIncidentSeverities,
   loadLicenceAcceptance,
   loadAttestationsForSubject,
+  loadDestinationMembers,
 } from "@/lib/handoff-data";
+import { loadCoverageForHandoff, assessReleaseCoverage } from "@/lib/handoff-coverage";
 import { SignInGate, AcceptLicenceButton, StepUpReveal, ImportVerificationForm } from "./HandoffClient";
 
 export const metadata: Metadata = {
@@ -56,24 +58,38 @@ export default async function HandoffPage({
   let licenceAcceptedByBothParties = false;
   let blockingIncidentSeverities: string[] = [];
   let assessments: ReturnType<typeof assess>[] = [];
+  let members: { userId: string; email: string; displayName: string }[] = [];
+  let coverageBlock: { explain: string } | null = null;
 
   try {
     const sql = getSql();
     record = await getSession(sql);
     handoff = await loadHandoff(sql, id);
-    if (handoff) {
+    if (handoff && !handoff.destinationMismatch) {
       isMember = record ? await isDestinationMember(sql, record.session.userId, handoff.destinationId) : false;
       licenceAcceptedByBothParties = await loadLicenceAcceptance(sql, handoff.licenseTermVersionId);
-      blockingIncidentSeverities = await loadBlockingIncidentSeverities(
-        sql,
-        handoff.tenantId,
-        handoff.licenseTermId,
-        handoff.licensedAssetId,
-      );
+      blockingIncidentSeverities = await loadBlockingIncidentSeverities(sql, handoff.tenantId, {
+        licensedAssetId: handoff.licensedAssetId,
+        authorizationId: handoff.authorizationId,
+        destinationId: handoff.destinationId,
+      });
+      if (!record) {
+        members = await loadDestinationMembers(sql, handoff.tenantId, handoff.destinationId);
+      }
       if (handoff.authorizationId) {
         const demoNow = await getDemoNow(sql, handoff.tenantId);
         const attestations = await loadAttestationsForSubject(sql, handoff.tenantId, handoff.authorizationId);
         assessments = CLAIMS.map((c) => assess(c.key, attestations, demoNow));
+
+        const coverage = await loadCoverageForHandoff(sql, handoff, demoNow);
+        if (coverage) {
+          const decision = assessReleaseCoverage(coverage);
+          if (!decision.allowed) {
+            coverageBlock = {
+              explain: decision.blockingEdge?.explain ?? "The licence chain for this asset is not currently provable.",
+            };
+          }
+        }
       }
     }
   } catch {
@@ -105,6 +121,22 @@ export default async function HandoffPage({
     );
   }
 
+  // ---- Data-integrity refusal: never pick a side. See lib/handoff-data.ts#HandoffView. ----------
+  if (handoff.destinationMismatch) {
+    return (
+      <Container className="py-16">
+        <div className="mx-auto max-w-lg text-center">
+          <TriangleAlert className="mx-auto h-10 w-10 text-danger" aria-hidden="true" />
+          <h1 className="mt-4 text-xl font-semibold text-fg">This handoff has a data-integrity problem</h1>
+          <p className="mt-2 text-sm leading-6 text-fg-muted">
+            Its destination does not match its licence term&apos;s destination. Nothing can be shown or
+            released until this is corrected — contact your Boostwire desk contact.
+          </p>
+        </div>
+      </Container>
+    );
+  }
+
   const decision = authorizeReveal({
     session: record?.session ?? null,
     destinationId: handoff.destinationId,
@@ -112,6 +144,8 @@ export default async function HandoffPage({
     stepUpVerifiedAt: record?.stepUpVerifiedAt ?? null,
     blockingIncidentSeverities,
     isMember,
+    handoffState: handoff.state,
+    authorizationRevokedAt: handoff.platformRevokedAt,
   });
 
   // ---- No session at all: show only the sign-in gate. -------------------
@@ -134,7 +168,7 @@ export default async function HandoffPage({
                 : "Boostwire could not sign you in. Try again below."}
           </Callout>
         ) : null}
-        <SignInGate handoffId={id} />
+        <SignInGate handoffId={id} members={members} />
       </Container>
     );
   }
@@ -181,6 +215,12 @@ export default async function HandoffPage({
             </Callout>
           ) : null}
 
+          {coverageBlock ? (
+            <Callout tone="danger" title="Rights-coverage engine: not currently releasable">
+              {coverageBlock.explain}
+            </Callout>
+          ) : null}
+
           <Card>
             <CardHeader>
               <CardTitle>Licence terms</CardTitle>
@@ -212,6 +252,13 @@ export default async function HandoffPage({
                 <Badge tone={handoff.buyerAccepted ? "success" : "outline"}>
                   Buyer {handoff.buyerAccepted ? "accepted" : "has not accepted"}
                 </Badge>
+                {handoff.creatorAccepted &&
+                handoff.buyerAccepted &&
+                handoff.acceptanceHashCreator &&
+                handoff.acceptanceHashBuyer &&
+                handoff.acceptanceHashCreator !== handoff.acceptanceHashBuyer ? (
+                  <Badge tone="danger">Accepted DIFFERENT terms — mismatch</Badge>
+                ) : null}
               </div>
               {!handoff.buyerAccepted && handoff.licenseTermVersionId ? (
                 <div className="mt-4">
@@ -276,7 +323,7 @@ export default async function HandoffPage({
 
         <div className="space-y-6">
           {handoff.authorizationId ? (
-            !decision.allowed ? (
+            !decision.allowed || coverageBlock ? (
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
@@ -285,14 +332,14 @@ export default async function HandoffPage({
                 </CardHeader>
                 <CardContent>
                   <p className="text-sm leading-6 text-fg-muted">
-                    {DENIAL_MESSAGE[decision.denial as RevealDenial]}
+                    {!decision.allowed ? DENIAL_MESSAGE[decision.denial as RevealDenial] : coverageBlock?.explain}
                   </p>
                 </CardContent>
               </Card>
             ) : (
               <StepUpReveal
                 handoffId={id}
-                stepUpFresh={isStepUpFresh(record.stepUpVerifiedAt)}
+                stepUpFresh={isStepUpFresh(record.stepUpVerifiedAt, record.stepUpHandoffId, handoff.id)}
               />
             )
           ) : null}
