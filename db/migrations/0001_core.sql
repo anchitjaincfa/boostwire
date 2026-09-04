@@ -12,9 +12,9 @@
 --  * audit_event is append-only, enforced by revoking UPDATE/DELETE from the app role. A hash
 --    chain inside the same mutable database would be theatre.
 
-set search_path = boostwire, public;
-
-create extension if not exists pgcrypto;
+-- `extensions` is on the path because Supabase installs pgcrypto there. gen_random_uuid() is
+-- built into Postgres 13+, so no CREATE EXTENSION is needed — and the app role could not run one.
+set search_path = boostwire, public, extensions;
 
 -- ---------------------------------------------------------------------------
 -- Tenancy. ONE demo tenant id, generated into both SQL and TypeScript.

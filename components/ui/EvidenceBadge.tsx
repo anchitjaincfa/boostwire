@@ -10,13 +10,17 @@ import {
 import { format } from "date-fns";
 import { cn } from "@/lib/cn";
 
-export type EvidenceGrade =
-  | "unknown"
-  | "creator_declared"
-  | "buyer_observed"
-  | "corroborated"
-  | "conflicting"
-  | "stale";
+/**
+ * SEAM GUARD: this type is NOT declared here. It is the contract's `PresentationLabel`, re-exported
+ * so there is exactly one list of grade values in the codebase. If the contract adds a grade, the
+ * `Record<EvidenceGrade, ...>` maps below stop compiling — which is the point.
+ *
+ * Note the contract deliberately does not PERSIST a grade: grades are derived at render time from
+ * atomic attestations, because a single enum conflates who attested, whether they agree, and how
+ * fresh each report is.
+ */
+export type { PresentationLabel as EvidenceGrade } from "@/lib/contract/attestation";
+import type { PresentationLabel as EvidenceGrade } from "@/lib/contract/attestation";
 
 export interface EvidenceBadgeProps {
   /** What Boostwire actually knows about this fact right now. */

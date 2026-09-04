@@ -21,7 +21,9 @@ const dir = join(process.cwd(), 'db', 'migrations');
 const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
 
 try {
-  await sql`create schema if not exists boostwire`;
+  // The `boostwire` schema and the least-privilege `boostwire_app` role are provisioned out of
+  // band by an administrator. This script deliberately runs as a role that CANNOT create schemas
+  // or extensions, so a migration can never quietly widen its own blast radius.
   await sql`
     create table if not exists boostwire.schema_migration (
       filename    text primary key,

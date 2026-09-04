@@ -12,7 +12,17 @@ export const metadata: Metadata = {
   description: "Illustrative pricing: a clearing fee per cleared post, plus a monthly rights-monitoring subscription.",
 };
 
-const TIERS = [
+interface Tier {
+  name: string;
+  monitoring: string;
+  period: string;
+  postsIncluded: string;
+  features: readonly string[];
+  /** Optional: only the recommended tier sets this. */
+  highlight?: boolean;
+}
+
+const TIERS: readonly Tier[] = [
   {
     name: "Starter",
     monitoring: "$400",
