@@ -1,0 +1,39 @@
+name: migrate
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Also reseed the demo corpus after migrating"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    environment: database
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Apply migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: node scripts/migrate.mjs
+      - name: Seed demo corpus
+        if: ${{ inputs.seed }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: npm run seed
+      - name: Assert the demo tenant exists
+        # Guards the highest-probability silent failure: the SQL seed and the TypeScript constant
+        # drifting apart, so everything "exists" but every query returns zero rows.
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: npm run assert:tenant

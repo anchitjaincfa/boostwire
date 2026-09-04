@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# CI is read-only. It runs `npm ci`, which can never CREATE a lockfile — only the scaffold
+# workflow is allowed to author derived files.
+permissions:
+  contents: read
+
+jobs:
+  # Independent jobs on purpose: Next 16's `next build` no longer runs lint, so folding lint into
+  # the build step would silently skip it.
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      # Next 16 emits a layout using the generated LayoutProps global — typegen MUST run first.
+      - run: npm run typecheck
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npx eslint .
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npx next build
+
+  lockfile-is-reproducible:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      # A hand-edited package-lock.json is fatal: `npm ci` exits rather than repair a mismatch.
+      # This job proves the committed lockfile is exactly what the tools would generate.
+      - run: npm ci
+      - run: npm install --package-lock-only --ignore-scripts
+      - run: git diff --exit-code -- package-lock.json
+      - name: Record what actually resolved
+        run: npm ls typescript eslint next react tailwindcss vitest zod postgres || true
