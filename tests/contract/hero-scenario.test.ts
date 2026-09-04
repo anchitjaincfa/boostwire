@@ -185,7 +185,9 @@ describe('hero scenario — end to end through the real engine', () => {
       observedAd: {
         ...baseInput().observedAd,
         id: 'ad-b', campaignId: '8002', adGroupId: '9002', adId: '9202',
-        status: 'paused', lastDeliveredAt: '2026-10-01T00:00:00.000Z',
+        // Must be past the boundary in UTC: the licence ends 2026-09-30 inclusive in
+        // America/Los_Angeles, which is 2026-10-01T07:00Z. An earlier timestamp is still covered.
+        status: 'paused', lastDeliveredAt: '2026-10-02T00:00:00.000Z',
       },
     });
 
@@ -336,11 +338,17 @@ describe('platform revocation vs contractual termination are distinct', () => {
     const asOf = at('2026-09-15T12:00:00.000Z');
     const terminated = baseInput({
       licenseTermVersion: { ...baseInput().licenseTermVersion, contractTerminatedAt: '2026-09-12T00:00:00.000Z' },
+      // Both window_start AND window_end must be corroborated: the engine will not call an
+      // authorization proven on half the window.
       attestations: [
         attestation({ id: 'a1', attestingParty: 'creator', claimKey: 'authorization.window_end',
           normalizedValue: '2026-09-30T23:59:59.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
         attestation({ id: 'a2', attestingParty: 'buyer', claimKey: 'authorization.window_end',
           normalizedValue: '2026-09-30T23:59:59.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
+        attestation({ id: 'a3', attestingParty: 'creator', claimKey: 'authorization.window_start',
+          normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
+        attestation({ id: 'a4', attestingParty: 'buyer', claimKey: 'authorization.window_start',
+          normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-14T00:00:00.000Z' }),
       ],
     });
     const graph = evaluateCoverage(terminated, asOf);

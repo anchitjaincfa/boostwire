@@ -115,15 +115,25 @@ describe('canonical id vocabulary', () => {
     return out;
   }
 
+  /** Strip comments and string literals: an id alias only matters as CODE, not as prose. */
+  function stripNonCode(src: string): string {
+    return src
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')   // block comments
+      .replace(/\/\/[^\n]*/g, ' ')           // line comments
+      .replace(/`(?:\\.|[^`\\])*`/g, ' ')     // template literals (SQL lives here)
+      .replace(/'(?:\\.|[^'\\])*'/g, ' ')     // single-quoted strings
+      .replace(/"(?:\\.|[^"\\])*"/g, ' ');    // double-quoted strings
+  }
+
   it('no source file uses a banned id alias', () => {
     const offenders: string[] = [];
     for (const root of SRC_ROOTS) {
       for (const file of walk(root)) {
         // ids.ts declares the aliases in order to ban them.
         if (file.endsWith(join('lib', 'contract', 'ids.ts'))) continue;
-        const text = readFileSync(file, 'utf8');
+        const code = stripNonCode(readFileSync(file, 'utf8'));
         for (const alias of BANNED_ID_ALIASES) {
-          if (new RegExp(`\\b${alias}\\b`).test(text)) offenders.push(`${file}: ${alias}`);
+          if (new RegExp(`\\b${alias}\\b`).test(code)) offenders.push(`${file}: ${alias}`);
         }
       }
     }

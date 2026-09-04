@@ -24,14 +24,17 @@ export const Uuid = z.string().uuid();
  * The canonical id vocabulary. Left column is the ONLY accepted spelling.
  * Banned aliases are listed so the lint test can enforce them.
  */
+// Only camelCase TYPESCRIPT identifiers are banned. snake_case spellings are deliberately absent:
+// they are the real column names in SQL, so banning them would fire on every legitimate query.
+// Bare English words ('campaign') are absent for the same reason — they appear in prose and copy.
 export const CANONICAL_IDS = {
-  adAccountId: ['accountId', 'account_id', 'adaccountId'],
-  adGroupId: ['adSetId', 'adsetId', 'ad_set_id', 'adgroupId'],
-  adId: ['advertId', 'creativeId'],
-  campaignId: ['campaign'],
+  adAccountId: ['accountId', 'adaccountId'],
+  adGroupId: ['adSetId', 'adsetId', 'adgroupId'],
+  adId: ['advertId'],
+  campaignId: ['campaignID'],
   businessCenterId: ['bcId', 'businessCentreId'],
-  assetId: ['postId', 'post_id', 'videoId'],
-  creativeVersionId: ['creativeId', 'versionId'],
+  assetId: ['postId', 'videoId'],
+  creativeVersionId: ['creativeId', 'creativeRef'],
 } as const satisfies Record<string, readonly string[]>;
 
 export type CanonicalIdName = keyof typeof CANONICAL_IDS;
