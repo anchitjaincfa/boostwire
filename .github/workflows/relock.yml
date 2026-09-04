@@ -1,0 +1,40 @@
+name: relock
+
+# `npm install` on a linux-x64 runner omits the bundled OPTIONAL deps of
+# @tailwindcss/oxide-wasm32-wasi, while `npm install --package-lock-only` includes them because it
+# resolves platform-independently. The two forms therefore disagree, which is npm's wart and not
+# ours. This workflow commits the superset (--package-lock-only) form so both agree and the
+# reproducibility check in CI stays meaningful instead of being weakened.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  relock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm install --package-lock-only --ignore-scripts
+      - name: Prove `npm ci` still accepts it
+        run: npm ci
+      - name: Prove it is now idempotent
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          git diff --exit-code -- package-lock.json
+      - name: Commit if changed
+        run: |
+          git config user.name "boostwire-scaffold"
+          git config user.email "scaffold@users.noreply.github.com"
+          if ! git diff --quiet -- package-lock.json; then
+            git add package-lock.json
+            git commit -m "chore(deps): regenerate package-lock.json in its platform-independent form"
+            git push origin HEAD:main
+          else
+            echo "lockfile already canonical"
+          fi
