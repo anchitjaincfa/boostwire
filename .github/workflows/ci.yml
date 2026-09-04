@@ -11,10 +11,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  # Independent jobs on purpose: Next 16's `next build` no longer runs lint, so folding lint into
-  # the build step would silently skip it.
-  typecheck:
+  # Deliberately ONE job. Private-repo runner concurrency on this account starves a multi-job
+  # matrix, and six queued jobs finish slower than one sequential job. The steps stay SEPARATE
+  # because Next 16's `next build` no longer runs lint — folding lint into the build would
+  # silently skip it.
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -23,54 +29,33 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
+
+      - name: Generated SQL is in sync with the TypeScript constant
+        # Guards the highest-probability silent failure in a parallel build: the demo tenant id
+        # drifting between the SQL seed and lib/contract/tenant.ts, so every query returns zero rows.
+        run: |
+          npm run gen:sql
+          git diff --exit-code -- db/migrations/0003_demo_tenant.sql
+
       # Next 16 emits a layout using the generated LayoutProps global — typegen MUST run first.
-      - run: npm run typecheck
+      - name: Typecheck
+        run: npm run typecheck
 
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
-      - run: npm test
+      - name: Tests
+        run: npm test
 
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
-      - run: npx eslint .
+      - name: Lint
+        run: npx eslint .
 
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
-      - run: npx next build
+      - name: Build
+        run: npx next build
 
-  lockfile-is-reproducible:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-          cache: npm
-      # A hand-edited package-lock.json is fatal: `npm ci` exits rather than repair a mismatch.
-      # This job proves the committed lockfile is exactly what the tools would generate.
-      - run: npm ci
-      - run: npm install --package-lock-only --ignore-scripts
-      - run: git diff --exit-code -- package-lock.json
+      - name: Lockfile is reproducible
+        # A hand-edited package-lock.json is fatal: `npm ci` exits rather than repair a mismatch.
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          git diff --exit-code -- package-lock.json
+
       - name: Record what actually resolved
+        if: always()
         run: npm ls typescript eslint next react tailwindcss vitest zod postgres || true
