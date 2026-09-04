@@ -624,7 +624,14 @@ function buildDeal(params: {
     // what lets a genuinely healthy, currently-delivering deal actually reach `verdict ===
     // 'covered'` when evaluated through the real evaluateCoverage() — periodic re-attestation on
     // an active flight is realistic, not just a test fixture.
-    const reconfirmAtMs = clamp(demoNowMs - uniform(rng, 0.5, 8) * DAY_MS, importedAtMs + HOUR_MS, demoNowMs);
+    //
+    // Draws from its OWN forked stream, never the shared `rng` — this is the one branch that
+    // previously consumed an extra `uniform()` from `rng` here, which silently shifted every
+    // later draw in this function (impressions, spend, the second-ad chance) for every currently
+    // -delivering deal and perturbed downstream correlations that have nothing to do with
+    // attestations. A new draw belongs on a stream nothing else reads from.
+    const reconfirmRng = forkRng(seed, `deal:${asset.row.id}:reconfirm`);
+    const reconfirmAtMs = clamp(demoNowMs - uniform(reconfirmRng, 0.5, 8) * DAY_MS, importedAtMs + HOUR_MS, demoNowMs);
     result.attestations.push(
       {
         id: uuidFrom(idRng), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,

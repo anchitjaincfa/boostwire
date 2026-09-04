@@ -6,6 +6,7 @@
  * A persona is a bundle of mutually consistent facts (name -> handle -> locale -> timezone ->
  * category -> bio -> email), never independently-Faker'd fields glued together.
  */
+import { createHash } from 'node:crypto';
 import type { RNG } from './rng';
 import { chance, forkRng, int, pick, pickWeighted, uniform, uuidFrom } from './rng';
 
@@ -148,19 +149,34 @@ const CATEGORY_BIO_TEMPLATES: Record<CreatorCategory, string[]> = {
 };
 
 const HANDLE_STYLES: ((first: string, last: string, rng: RNG) => string)[] = [
-  (f, l) => `${slug(f)}.${slug(l)}`,
-  (f, l) => `the.${slug(f)}.${slug(l)}`,
-  (f, l, rng) => `${slug(f)}${int(rng, 2, 88)}`,
-  (f, l, rng) => `${slug(l)}.does.${['stuff', 'things', 'it', 'life'][int(rng, 0, 3)]}`,
-  (f, l) => `real${slug(f)}${slug(l)[0] ?? ''}`,
+  (f, l) => `${romanize(f)}.${romanize(l)}`,
+  (f, l) => `the.${romanize(f)}.${romanize(l)}`,
+  (f, l, rng) => `${romanize(f)}${int(rng, 2, 88)}`,
+  (f, l, rng) => `${romanize(l)}.does.${['stuff', 'things', 'it', 'life'][int(rng, 0, 3)]}`,
+  (f, l) => `real${romanize(f)}${romanize(l)[0] ?? ''}`,
 ];
 
+/** Strips to a-z0-9 after decomposing accents — empty for a script with no Latin decomposition
+ * (e.g. Hangul). Never call this directly for a handle/email local part; use `romanize()`. */
 function slug(s: string): string {
   return s
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * `slug()` made TOTAL: a script with no Latin decomposition (Hangul creator names, for example —
+ * ko-KR is in LOCALE_PROFILES below) strips to an empty string, which previously produced handles
+ * like a bare `.` and emails like `@creatormail.example` with no local part at all. Falls back to
+ * a short, deterministic (no RNG — draw order elsewhere must not shift), content-derived token so
+ * every name romanizes to something non-empty.
+ */
+function romanize(s: string): string {
+  const base = slug(s);
+  if (base) return base;
+  return `x${createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 7)}`;
 }
 
 export interface CreatorPersona {
@@ -220,7 +236,7 @@ function makeCreator(rng: RNG, seq: number): CreatorPersona {
   // Baseline engagement rate anti-correlates loosely with follower count (bigger accounts, lower %).
   const sizeFactor = Math.min(1, Math.max(0, 1 - Math.log10(followers) / 9));
   const baselineEr = Number(clampEr(uniform(rng, 0.015, 0.07) * (0.6 + sizeFactor)).toFixed(4));
-  const emailHandle = slug(`${first}.${last}`);
+  const emailHandle = romanize(`${first}.${last}`);
   const email = `${emailHandle}@${pick(rng, ['creatormail.example', 'inbox.example', 'studiomail.example'])}`;
   const isMinor = chance(rng, 0.03); // rare, deliberate — drives the co-rights finding
   return {

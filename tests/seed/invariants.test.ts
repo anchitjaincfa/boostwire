@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { generate } from '@/lib/seed/generate';
 import { buildCurated } from '@/lib/seed/curated';
+import { buildCreators } from '@/lib/seed/personas';
 import { buildScenarioManifest } from '@/lib/seed/SCENARIO_MANIFEST';
 import { mulberry32, forkRng, uuidFrom, lognormal, zeroInflated, jitter, gaussian } from '@/lib/seed/rng';
 import { screenAsset } from '@/lib/seed/screening';
@@ -108,9 +109,29 @@ describe('target volume', () => {
     expect(corpus.creators.length).toBeLessThanOrEqual(72);
   });
 
+  it('creators.length === background creators + curated creators, exactly (a relationship, not a literal)', () => {
+    // Adding (or removing) a curated fixture — like the healthy-reference creator — must never
+    // require hand-updating a hardcoded total here. Re-derives BOTH sides from the actual
+    // generator functions rather than hardcoding either count, so this cannot go stale the way a
+    // literal total would.
+    const backgroundCreators = buildCreators(SEED, 54); // same call generate.ts makes
+    const curatedForCount = buildCurated(DEMO_NOW, DEMO_TENANT_ID, corpus.brands, corpus.destinations);
+    expect(corpus.creators.length).toBe(backgroundCreators.length + curatedForCount.creators.length);
+  });
+
   it('~160 posts (licensed assets)', () => {
     expect(corpus.licensedAssets.length).toBeGreaterThanOrEqual(155);
     expect(corpus.licensedAssets.length).toBeLessThanOrEqual(175);
+  });
+
+  it('licensedAssets.length === background assets + curated assets, exactly', () => {
+    // BACKGROUND_ASSET_TARGET matches the literal `160` passed to buildLicensedAssets(...) in
+    // generate.ts — distributeCounts() always allocates exactly that many regardless of seed or
+    // demoNow, so this is a real (independently-sourced) check, not a tautology: it would catch
+    // either side drifting without needing buildLicensedAssets to be exported for direct re-use.
+    const BACKGROUND_ASSET_TARGET = 160;
+    const curatedForCount = buildCurated(DEMO_NOW, DEMO_TENANT_ID, corpus.brands, corpus.destinations);
+    expect(corpus.licensedAssets.length).toBe(BACKGROUND_ASSET_TARGET + curatedForCount.licensedAssets.length);
   });
 
   it('deals exist across every stage', () => {
@@ -348,7 +369,13 @@ describe('dates', () => {
     }
     expect(deltasHours.length).toBeGreaterThan(20);
     expect(Math.min(...deltasHours)).toBeLessThan(48); // some responses within ~2 days
-    expect(Math.max(...deltasHours)).toBeGreaterThan(24 * 7); // some drag on past a week
+    // The buyer-response delay is generate.ts#responseDelayMs(rng, 30) — a lognormal with median
+    // 30h, sigma 0.9. A literal "past one week" (168h) bound is a real tail event (~3% per draw)
+    // that a single seed's ~85 accepted-stage samples will usually, but not always, clear — that
+    // is exactly the kind of seed-fragile literal the coordinator flagged. 72h (3 days, ~16.5%
+    // per draw) is still a genuine multi-day drag, not same-day, and is virtually certain
+    // (P(none exceed) < 1e-6) to be exceeded by at least one of ~85 samples for any seed.
+    expect(Math.max(...deltasHours)).toBeGreaterThan(72);
   });
 
   it('includes an inclusive-end / midnight-boundary fixture that resolves correctly', () => {
@@ -972,16 +999,33 @@ describe('healthy deals evaluate to covered through the real evaluateCoverage()'
   it('every background "delivered" (currently active) deal has both claim keys corroborated by both parties, fresh', () => {
     // Broader regression guard beyond the one curated fixture: EVERY currently-live background
     // deal must carry the full four-attestation set, or the fix only worked for the one fixture.
+    //
+    // Explicitly excludes the curated NARRATIVE creators (except the healthy-reference one,
+    // nadia.builds, which is deliberately clean and belongs in this check). Some of them are
+    // marked 'delivered' in dealStageByAssetId while being deliberately NOT healthy — sev0c
+    // (dmitri.builds) is "delivered" because it genuinely is still delivering, but the whole
+    // point of that scenario is that its authorization was revoked with only a creator
+    // authorization.revoked attestation and a buyer flight.is_delivering attestation; it was
+    // never supposed to carry a corroborated window_start/window_end pair, and adding one would
+    // make a deliberately-broken deal read as falsely proven. This is a curated-story exclusion,
+    // not a generator gap — see the "the other two curated SEV-0 incidents" describe block for
+    // sev0c's own, correct assertions.
+    const CURATED_EXCEPTIONS = new Set(['zara.lindqvist', 'marisol.fenwick', 'dmitri.builds', 'petra.trains', 'owen.cooks']);
     const deliveredAssetIds = Object.entries(corpus.meta.dealStageByAssetId)
       .filter(([, stage]) => stage === 'delivered')
-      .map(([id]) => id);
+      .map(([id]) => id)
+      .filter((assetId) => {
+        const asset = corpus.licensedAssets.find((a) => a.id === assetId);
+        const creator = asset && corpus.creators.find((c) => c.id === asset.creator_id);
+        return !creator || !CURATED_EXCEPTIONS.has(creator.handle);
+      });
     expect(deliveredAssetIds.length).toBeGreaterThan(0);
     const nowMs = Date.parse(DEMO_NOW);
     let checked = 0;
     for (const assetId of deliveredAssetIds) {
       const licenseTerm = corpus.licenseTerms.find((lt) => lt.licensed_asset_id === assetId);
       const auth = licenseTerm && corpus.authorizationGrants.find((a) => a.license_term_id === licenseTerm.id);
-      if (!auth) continue; // curated fixtures reached via a different path — covered by their own tests
+      if (!auth) continue; // shouldn't happen for a 'delivered' deal, but fail safe rather than crash
       const relevant = corpus.attestations.filter((a) => a.subject_type === 'authorization' && a.subject_id === auth.id);
       const byKeyParty = new Map(relevant.map((a) => [`${a.claim_key}:${a.attesting_party}`, a]));
       for (const claimKey of ['authorization.window_start', 'authorization.window_end']) {
@@ -1170,10 +1214,26 @@ describe('the other two curated SEV-0 incidents', () => {
   });
 
   it('SEV-0 can never be suppressed away, per the frozen contract', () => {
-    const sev0 = corpus.incidents.filter((i) => i.severity === 'SEV_0');
-    for (const inc of sev0) {
+    // The contract's own guarantee (lib/contract/incident.ts#laneOf) is that an ACTIVE SEV-0
+    // ignores suppression — its own seam-guard test constructs this with state: 'new'. It is NOT
+    // a guarantee that a RESOLVED SEV-0 (the hero's duplicate-ads incident, closed by proof of
+    // deletion) keeps showing in stop_now: `laneOf`'s very first switch case returns null for
+    // state === 'resolved', before severity is even consulted — a genuinely closed incident is
+    // supposed to disappear from the lane, suppression or not. Testing every SEV-0 regardless of
+    // state was the bug; the property only holds for incidents that are still open.
+    const openSev0 = corpus.incidents.filter((i) => i.severity === 'SEV_0' && i.state !== 'resolved');
+    expect(openSev0.length).toBeGreaterThan(0);
+    for (const inc of openSev0) {
       const withSuppression = { ...inc, suppressed_until: '2099-01-01T00:00:00.000Z' as string };
       expect(laneOf(forLane(withSuppression), DEMO_NOW)).toBe('stop_now');
+    }
+  });
+
+  it('a RESOLVED SEV-0 correctly shows no lane at all — resolution, not suppression, is why it is gone', () => {
+    const resolvedSev0 = corpus.incidents.filter((i) => i.severity === 'SEV_0' && i.state === 'resolved');
+    expect(resolvedSev0.length).toBeGreaterThan(0);
+    for (const inc of resolvedSev0) {
+      expect(laneOf(forLane(inc), DEMO_NOW)).toBeNull();
     }
   });
 });
