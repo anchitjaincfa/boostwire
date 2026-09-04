@@ -26,10 +26,21 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: node scripts/migrate.mjs
       - name: Seed demo corpus
+        # NOT `node --experimental-strip-types scripts/seed.mts`: Node cannot resolve the `@/` path
+        # alias that lib/seed/** uses, so the seeder is invoked through the deployed app instead,
+        # where Next's resolver is already configured. One code path, no duplicate module graph.
         if: ${{ inputs.seed }}
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: npm run seed
+          DEMO_OPERATOR_TOKEN: ${{ secrets.DEMO_OPERATOR_TOKEN }}
+          APP_URL: https://boostwire-anchit-jain-s-projects.vercel.app
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /tmp/seed.json -w '%{http_code}' -X POST "$APP_URL/api/demo/reset" \
+            -H "content-type: application/json" \
+            -H "x-boostwire-operator: $DEMO_OPERATOR_TOKEN" \
+            -d '{"confirm":"reset-demo"}')
+          echo "HTTP $code"; cat /tmp/seed.json; echo
+          test "$code" = "200"
       - name: Assert the demo tenant exists
         # Guards the highest-probability silent failure: the SQL seed and the TypeScript constant
         # drifting apart, so everything "exists" but every query returns zero rows.
