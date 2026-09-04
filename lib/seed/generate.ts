@@ -1010,7 +1010,10 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
     const buyerId = uuidFrom(workflowIdRng);
     buyerAppUsers.push({
       id: buyerId, tenant_id: tenantId,
-      email: `media-desk@${slug || 'buyer'}.example`,
+      // Include a stable per-destination discriminator: two destinations CAN share a legal entity
+      // (a brand with separate regional ad accounts, or a subsidiary), and `app_user` has
+      // `unique (tenant_id, email)`.
+      email: `media-desk+${dest.id.slice(0, 8)}@${slug || 'buyer'}.example`,
       display_name: `${dest.legal_entity} media desk`,
       role: 'buyer', password_hash: BUYER_PASSWORD_PLACEHOLDER,
       created_at: dest.created_at,
