@@ -239,7 +239,11 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
     }
     // 16 ---------------------------------------------------------------------------------------
     if (corpus.clauses.length) {
-      await tx`insert into clause ${tx(corpus.clauses, 'clause_version_id', 'tenant_id', 'clause_number', 'text')}`;
+      // `clause_version_id` is CONTENT-ADDRESSED: sha256(clause number + text). Two deals carrying
+      // identical clause text therefore produce the SAME row by design — that is the point of
+      // content addressing, not a collision. Deduplicate before inserting.
+      const uniqueClauses = [...new Map(corpus.clauses.map((c) => [c.clause_version_id, c])).values()];
+      await tx`insert into clause ${tx(uniqueClauses, 'clause_version_id', 'tenant_id', 'clause_number', 'text')}`;
     }
     // 17 ---------------------------------------------------------------------------------------
     if (corpus.acceptanceRecords.length) {
@@ -270,7 +274,9 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
     // 20 -- jsonb: constraint_json -------------------------------------------------------------
     if (corpus.compiledControls.length) {
       await Promise.all(
-        corpus.compiledControls.map(
+        // `obligation_instance_id` is derived from (licenseTermId, constraint semantics), so the
+        // same control compiled twice is the same obligation. Same reasoning as clauses above.
+        [...new Map(corpus.compiledControls.map((c) => [c.obligation_instance_id, c])).values()].map(
           (c) => tx`
             insert into compiled_control (obligation_instance_id, tenant_id, license_term_version_id, constraint_json, source_clause_version_id, created_at)
             values (${c.obligation_instance_id}, ${c.tenant_id}, ${c.license_term_version_id}, ${jsonbParam(c.constraint_json)}::text::jsonb, ${c.source_clause_version_id}, ${c.created_at})
