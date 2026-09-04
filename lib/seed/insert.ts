@@ -1,0 +1,193 @@
+/**
+ * Loads a generated SeedCorpus into Postgres via postgres.js.
+ *
+ * CRITICAL (seam guard, lib/db.ts): every jsonb value is bound with `jsonbParam(v)` and the
+ * `::text::jsonb` cast — NEVER a bare object bound to a `::jsonb` placeholder, and NEVER a
+ * pre-`JSON.stringify`'d string bound to one either. Both silently double-encode under
+ * postgres.js. The four jsonb-bearing tables (`creative_version.edits`,
+ * `compiled_control.constraint_json`, `attestation.normalized_value`,
+ * `incident_finding.payload`) are therefore inserted row-by-row with an explicit cast, never
+ * through the bulk array-insert helper used for every other table.
+ *
+ * `insertCorpus` first clears any existing rows for the corpus's tenant (children before
+ * parents, explicit order — several FKs here are RESTRICT/NO ACTION, not CASCADE, so this
+ * cannot be done by simply deleting the tenant row) and then inserts everything inside one
+ * transaction, so a reset-and-reseed is atomic: either the whole corpus is live, or none of it
+ * is.
+ */
+import { getSql, jsonbParam } from '@/lib/db';
+import { assertDemoTenant, DEMO_TENANT_NAME } from '@/lib/contract/tenant';
+import type { SeedCorpus } from './types';
+
+type Sql = ReturnType<typeof getSql>;
+
+async function clearTenantData(tx: Sql, tenantId: string): Promise<void> {
+  // Children before parents. Several FKs in db/migrations/0001_core.sql are RESTRICT or the
+  // Postgres default NO ACTION rather than CASCADE, so a bare `delete from tenant` would fail
+  // partway through — this explicit order is what actually works.
+  await tx`delete from incident_event where incident_id in (select id from incident where tenant_id = ${tenantId})`;
+  await tx`delete from incident_finding where incident_id in (select id from incident where tenant_id = ${tenantId})`;
+  await tx`delete from incident where tenant_id = ${tenantId}`;
+  await tx`delete from winddown_task where tenant_id = ${tenantId}`;
+  await tx`delete from observed_ad where tenant_id = ${tenantId}`;
+  await tx`delete from import_manifest where tenant_id = ${tenantId}`;
+  await tx`delete from attestation where tenant_id = ${tenantId}`;
+  await tx`delete from evidence_artifact where tenant_id = ${tenantId}`;
+  await tx`delete from authorization_grant where tenant_id = ${tenantId}`;
+  await tx`delete from acceptance_record where tenant_id = ${tenantId}`;
+  await tx`delete from compiled_control where tenant_id = ${tenantId}`;
+  await tx`delete from clause where tenant_id = ${tenantId}`;
+  await tx`delete from license_term_version where tenant_id = ${tenantId}`;
+  await tx`delete from license_term where tenant_id = ${tenantId}`;
+  await tx`delete from post_metric_snapshot where licensed_asset_id in (select id from licensed_asset where tenant_id = ${tenantId})`;
+  await tx`delete from creative_version where tenant_id = ${tenantId}`;
+  await tx`delete from licensed_asset where tenant_id = ${tenantId}`;
+  await tx`delete from creator where tenant_id = ${tenantId}`;
+  await tx`delete from advertiser_destination where tenant_id = ${tenantId}`;
+  await tx`delete from brand where tenant_id = ${tenantId}`;
+  await tx`delete from app_user where tenant_id = ${tenantId}`;
+}
+
+async function ensureTenant(tx: Sql, tenantId: string, slug: string): Promise<void> {
+  await tx`
+    insert into tenant (id, slug, name)
+    values (${tenantId}, ${slug}, ${DEMO_TENANT_NAME})
+    on conflict (id) do update set slug = excluded.slug
+  `;
+}
+
+export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
+  const sql = getSql();
+
+  await sql.begin(async (tx) => {
+    await ensureTenant(tx, corpus.tenant.id, corpus.tenant.slug);
+    await clearTenantData(tx, corpus.tenant.id);
+
+    // --- Plain (non-jsonb) tables: bulk array insert ------------------------------------------
+    if (corpus.appUsers.length) {
+      await tx`insert into app_user ${tx(corpus.appUsers, 'id', 'tenant_id', 'email', 'display_name', 'role', 'password_hash', 'created_at')}`;
+    }
+    if (corpus.brands.length) {
+      await tx`insert into brand ${tx(corpus.brands, 'id', 'tenant_id', 'name', 'legal_entity', 'category', 'created_at')}`;
+    }
+    if (corpus.destinations.length) {
+      await tx`insert into advertiser_destination ${tx(corpus.destinations, 'id', 'tenant_id', 'brand_id', 'legal_entity', 'business_center_id', 'ad_account_ids', 'countries', 'agency_of_record', 'created_at')}`;
+    }
+    if (corpus.creators.length) {
+      await tx`insert into creator ${tx(corpus.creators, 'id', 'tenant_id', 'handle', 'display_name', 'followers', 'baseline_er', 'locale', 'timezone', 'category', 'is_minor', 'created_at')}`;
+    }
+    if (corpus.licensedAssets.length) {
+      await tx`insert into licensed_asset ${tx(corpus.licensedAssets, 'id', 'tenant_id', 'creator_id', 'platform', 'platform_url', 'caption', 'posted_at', 'duration_s', 'music_source', 'features_minor', 'created_at')}`;
+    }
+    if (corpus.metricSnapshots.length) {
+      await tx`insert into post_metric_snapshot ${tx(corpus.metricSnapshots, 'id', 'licensed_asset_id', 'observed_at', 'views', 'likes', 'comments', 'shares', 'saves', 'is_correction')}`;
+    }
+    if (corpus.licenseTerms.length) {
+      await tx`insert into license_term ${tx(corpus.licenseTerms, 'id', 'tenant_id', 'licensed_asset_id', 'destination_id', 'creator_id', 'created_at')}`;
+    }
+    if (corpus.licenseTermVersions.length) {
+      // v1 rows (supersedes_id IS NULL) must land before any v2+ row that supersedes them.
+      const sorted = corpus.licenseTermVersions.slice().sort((a, b) => a.version_no - b.version_no);
+      await tx`insert into license_term_version ${tx(sorted, 'id', 'tenant_id', 'license_term_id', 'version_no', 'start_trigger', 'window_start', 'window_end', 'end_inclusive', 'controlling_timezone', 'contract_terminated_at', 'price_usd', 'effective_from', 'supersedes_id', 'created_at')}`;
+    }
+    if (corpus.clauses.length) {
+      await tx`insert into clause ${tx(corpus.clauses, 'clause_version_id', 'tenant_id', 'clause_number', 'text')}`;
+    }
+    if (corpus.acceptanceRecords.length) {
+      await tx`insert into acceptance_record ${tx(corpus.acceptanceRecords, 'id', 'tenant_id', 'license_term_version_id', 'party', 'typed_name', 'content_hash', 'accepted_at', 'ip_hash')}`;
+    }
+    if (corpus.authorizationGrants.length) {
+      // credentialPlain is NOT a DB column — map it to credential_ciphertext/credential_key_version.
+      // These are demo-only, unmistakably-invalid credentials (see lib/contract/tenant.ts
+      // demoCredential()); this is storage shaping, not real encryption.
+      const rows = corpus.authorizationGrants.map((a) => ({
+        id: a.id, tenant_id: a.tenant_id, license_term_id: a.license_term_id, method: a.method,
+        credential_ciphertext: a.credentialPlain ? Buffer.from(a.credentialPlain, 'utf8') : null,
+        credential_key_version: a.credentialPlain ? 1 : null,
+        platform_revoked_at: a.platform_revoked_at, created_at: a.created_at,
+      }));
+      await tx`insert into authorization_grant ${tx(rows, 'id', 'tenant_id', 'license_term_id', 'method', 'credential_ciphertext', 'credential_key_version', 'platform_revoked_at', 'created_at')}`;
+    }
+    if (corpus.evidenceArtifacts.length) {
+      await tx`insert into evidence_artifact ${tx(corpus.evidenceArtifacts, 'id', 'tenant_id', 'sha256', 'filename', 'content_type', 'byte_size', 'uploaded_by', 'uploaded_at')}`;
+    }
+    if (corpus.importManifests.length) {
+      await tx`insert into import_manifest ${tx(corpus.importManifests, 'id', 'tenant_id', 'destination_id', 'artifact_id', 'dialect', 'row_count', 'committed_at')}`;
+    }
+    if (corpus.observedAds.length) {
+      await tx`insert into observed_ad ${tx(corpus.observedAds, 'id', 'tenant_id', 'manifest_id', 'ad_account_id', 'campaign_id', 'ad_group_id', 'ad_id', 'creative_version_id', 'status', 'first_delivered_at', 'last_delivered_at', 'spend_usd', 'impressions', 'clicks', 'conversions')}`;
+    }
+    if (corpus.incidents.length) {
+      await tx`insert into incident ${tx(corpus.incidents, 'id', 'tenant_id', 'fingerprint', 'root_cause_code', 'severity', 'state', 'owner_id', 'title', 'opened_at', 'safe_through', 'runbook_deadline', 'exposure_predicates', 'suppressed_until', 'suppression_reason', 'resolved_at')}`;
+    }
+    if (corpus.incidentEvents.length) {
+      await tx`insert into incident_event ${tx(corpus.incidentEvents, 'id', 'incident_id', 'kind', 'actor', 'at', 'evidence_ref', 'note')}`;
+    }
+    if (corpus.winddownTasks.length) {
+      await tx`insert into winddown_task ${tx(corpus.winddownTasks, 'id', 'tenant_id', 'license_term_id', 'owner_id', 'due_at', 'acknowledged_at', 'proof_artifact_id', 'closed_at')}`;
+    }
+
+    // --- jsonb-bearing tables: row-by-row, jsonbParam() + ::text::jsonb every time ------------
+    if (corpus.creativeVersions.length) {
+      await Promise.all(
+        corpus.creativeVersions.map(
+          (c) => tx`
+            insert into creative_version (id, tenant_id, licensed_asset_id, observed_label, edits, created_at)
+            values (${c.id}, ${c.tenant_id}, ${c.licensed_asset_id}, ${c.observed_label}, ${jsonbParam(c.edits)}::text::jsonb, ${c.created_at})
+          `,
+        ),
+      );
+    }
+    if (corpus.compiledControls.length) {
+      await Promise.all(
+        corpus.compiledControls.map(
+          (c) => tx`
+            insert into compiled_control (obligation_instance_id, tenant_id, license_term_version_id, constraint_json, source_clause_version_id, created_at)
+            values (${c.obligation_instance_id}, ${c.tenant_id}, ${c.license_term_version_id}, ${jsonbParam(c.constraint_json)}::text::jsonb, ${c.source_clause_version_id}, ${c.created_at})
+          `,
+        ),
+      );
+    }
+    if (corpus.attestations.length) {
+      // supersedes_id is a self-FK: insert non-superseding rows first, then the rest — every
+      // supersession chain in this corpus is exactly one level deep, so two passes suffice.
+      const first = corpus.attestations.filter((a) => a.supersedes_id === null);
+      const rest = corpus.attestations.filter((a) => a.supersedes_id !== null);
+      for (const batch of [first, rest]) {
+        if (!batch.length) continue;
+        await Promise.all(
+          batch.map(
+            (a) => tx`
+              insert into attestation (id, tenant_id, subject_type, subject_id, claim_key, normalized_value, attesting_party, attestor_id, recorded_by_actor_id, method, evidence_ref, observed_at, recorded_at, supersedes_id, revoked_at)
+              values (${a.id}, ${a.tenant_id}, ${a.subject_type}, ${a.subject_id}, ${a.claim_key}, ${jsonbParam(a.normalized_value)}::text::jsonb, ${a.attesting_party}, ${a.attestor_id}, ${a.recorded_by_actor_id}, ${a.method}, ${a.evidence_ref}, ${a.observed_at}, ${a.recorded_at}, ${a.supersedes_id}, ${a.revoked_at})
+            `,
+          ),
+        );
+      }
+    }
+    if (corpus.incidentFindings.length) {
+      await Promise.all(
+        corpus.incidentFindings.map(
+          (f) => tx`
+            insert into incident_finding (id, incident_id, detector_id, summary, payload, observed_at)
+            values (${f.id}, ${f.incident_id}, ${f.detector_id}, ${f.summary}, ${jsonbParam(f.payload)}::text::jsonb, ${f.observed_at})
+          `,
+        ),
+      );
+    }
+  });
+
+  await assertDemoTenant(async (id) => {
+    const rows = await sql<{ id: string; slug: string }[]>`select id, slug from tenant where id = ${id}`;
+    return rows[0] ?? null;
+  });
+}
+
+/** Convenience: generate and insert in one call. Kept separate from `generate()` so a caller
+ * that only wants the in-memory corpus (e.g. the invariant tests) never touches the database. */
+export async function seedDatabase(demoNow: string, seed: number): Promise<SeedCorpus> {
+  const { generate } = await import('./generate');
+  const corpus = generate(demoNow, seed);
+  await insertCorpus(corpus);
+  return corpus;
+}
