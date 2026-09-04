@@ -418,7 +418,7 @@ export async function freezeHandoffsForLicenseTerm(
       returning id
     `;
     if (frozen.length > 0) {
-      await writeOutboxEvent(tx, {
+      await writeOutboxEvent(tx as unknown as Sql, {
         tenantId: input.tenantId,
         type: 'authorization.revoked',
         scopeAssetIds: [input.licensedAssetId],
@@ -488,7 +488,8 @@ export function toManifestRow(h: HandoffView, buyerWindow: { start: string | nul
     assetUrl: h.platformUrl,
     creatorHandle: h.creatorHandle,
     destinationLegalEntity: h.destinationLegalEntity,
-    adAccountId: h.adAccountIds[0] ?? '',
+    // PLURAL: emitting only the first account handed the traffic team an incomplete packet.
+    adAccountIds: h.adAccountIds,
     authorizationMethod: h.authorizationMethod ?? 'unknown',
     observedWindowStart: buyerWindow.start,
     observedWindowEnd: buyerWindow.end,

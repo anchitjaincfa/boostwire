@@ -865,7 +865,7 @@ export function buildCurated(
       claim_key: claimKey, normalized_value: value, attesting_party: party,
       attestor_id: party === 'creator' ? creatorId : destination.id,
       recorded_by_actor_id: party === 'creator' ? 'system:onboarding' : 'buyer-ops',
-      method: (party === 'creator' ? 'typed_attestation' : 'screenshot') as const,
+      method: party === 'creator' ? ('typed_attestation' as const) : ('screenshot' as const),
       evidence_ref: null, observed_at: iso(attestedAtMs), recorded_at: iso(attestedAtMs),
       supersedes_id: null, revoked_at: null,
     });

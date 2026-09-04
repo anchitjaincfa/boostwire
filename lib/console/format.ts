@@ -95,6 +95,8 @@ export const REASON_CODE_LABEL: Record<ReasonCode, string> = {
   evidence_conflicting: 'Creator and buyer disagree',
   evidence_malformed: 'Evidence was malformed',
   evaluator_failed: 'Evaluator failed to resolve this',
+  acceptance_terms_mismatch:
+    'Both parties signed, but they signed different snapshots of the terms — the content hashes do not match',
   one_sided_only: 'Only one party has attested',
   outside_window: 'Outside the required window',
   destination_mismatch: 'Wrong destination account',

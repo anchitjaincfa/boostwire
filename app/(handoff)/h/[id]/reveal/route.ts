@@ -161,7 +161,10 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
     const revealedTo = record.session.userId;
     let credential: DecryptedCredential;
     try {
-      credential = await sql.begin(async (tx) => {
+      credential = await sql.begin(async (rawTx) => {
+        // `sql.begin()` yields a TransactionSql, which is structurally narrower than Sql. Every
+        // helper below is transaction-safe by design, so widen once here rather than at each call.
+        const tx = rawTx as unknown as typeof sql;
         const consumed = await consumeStepUp(tx, { sessionId, handoffId: handoff.id });
         if (!consumed) {
           // Lost a race, or the challenge expired between the check above and here.

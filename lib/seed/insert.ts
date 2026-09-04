@@ -60,15 +60,15 @@
  */
 import { getSql, jsonbParam } from '@/lib/db';
 import { assertDemoTenant, DEMO_TENANT_NAME } from '@/lib/contract/tenant';
-import type { TransactionSql } from 'postgres';
 import type { SeedCorpus } from './types';
 
 // `sql.begin()` yields a TransactionSql, which is NOT assignable to Sql. Every helper here runs
 // inside the seeding transaction, so accept whichever the caller holds.
-// NOTE: do not try to derive this from `Sql['begin']` — that signature is overloaded (its first
-// argument may be a string of transaction options), so Parameters<> picks the wrong overload.
+// NOTE: a UNION of Sql | TransactionSql is NOT callable as a tagged template — their call
+// signatures differ, so every `tx\`...\`` becomes "This expression is not callable". Helpers take
+// Sql and callers cast the transaction handle once, at the call site.
 type Sql = ReturnType<typeof getSql>;
-type AnySql = Sql | TransactionSql<Record<string, unknown>>;
+type AnySql = Sql;
 
 /** Wall-clock TTL for seeded magic links — 30 minutes, matching lib/auth.ts#INVITE_TTL_MS. */
 const MAGIC_LINK_TTL_MS = 30 * 60 * 1000;
@@ -131,8 +131,8 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
   const sql = getSql();
 
   await sql.begin(async (tx) => {
-    await ensureTenant(tx, corpus.tenant.id, corpus.tenant.slug);
-    await clearTenantData(tx, corpus.tenant.id);
+    await ensureTenant(tx as unknown as Sql, corpus.tenant.id, corpus.tenant.slug);
+    await clearTenantData(tx as unknown as Sql, corpus.tenant.id);
 
     // 2-4 --------------------------------------------------------------------------------------
     if (corpus.appUsers.length) {
