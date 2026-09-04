@@ -21,7 +21,7 @@
  */
 import { NextResponse } from 'next/server';
 import { getSql } from '@/lib/db';
-import { getSession, isStepUpFresh } from '@/lib/session';
+import { getSession, isStepUpFresh, consumeStepUp } from '@/lib/session';
 import { authorizeReveal, isDestinationMember, revealWatermark, DENIAL_MESSAGE, CREDENTIAL_ROUTE_HEADERS } from '@/lib/auth';
 import { systemWallClock } from '@/lib/contract/clock';
 import {
@@ -78,6 +78,10 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
       stepUpVerifiedAt: record?.stepUpVerifiedAt ?? null,
       blockingIncidentSeverities,
       isMember,
+      // Both of these were loaded but never consulted, so a revoked handoff or a revoked platform
+      // grant still released a credential. Revocation now gates the release.
+      handoffState: handoff.state,
+      authorizationRevokedAt: handoff.platformRevokedAt ?? null,
     });
 
     if (!decision.allowed) {
@@ -119,6 +123,10 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
       revealedTo: record!.session.userId,
     });
     await markRevealed(sql, handoff.id);
+
+    // Step-up authorises exactly ONE reveal. Without consuming it here, a single re-authentication
+    // silently licensed unlimited reveals for the whole TTL window.
+    await consumeStepUp(sql, record!.session.userId);
 
     return NextResponse.json(
       { allowed: true, credential, watermark, method: handoff.authorizationMethod },

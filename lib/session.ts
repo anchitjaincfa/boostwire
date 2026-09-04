@@ -230,3 +230,14 @@ export async function consumeMagicLink(
     return null;
   }
 }
+
+/**
+ * Clear the step-up marker so the challenge authorises exactly ONE reveal.
+ *
+ * Uses the WALL clock domain (sessions never move with the demo clock). Called immediately after a
+ * successful reveal: a second reveal must re-authenticate rather than ride the same three-minute
+ * window.
+ */
+export async function consumeStepUp(sql: Sql, userId: string): Promise<void> {
+  await sql`update session set step_up_at = null where user_id = ${userId}`;
+}

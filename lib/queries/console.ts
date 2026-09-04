@@ -172,7 +172,12 @@ export async function loadEvaluationInputs(
       (select count(*) from acceptance_record ar
         where ar.license_term_version_id = ltv.id and ar.party = 'creator') as creator_accepted,
       (select count(*) from acceptance_record ar
-        where ar.license_term_version_id = ltv.id and ar.party = 'buyer') as buyer_accepted
+        where ar.license_term_version_id = ltv.id and ar.party = 'buyer') as buyer_accepted,
+      -- Counting rows is not enough: both parties must have signed the SAME snapshot.
+      (select ar.content_hash from acceptance_record ar
+        where ar.license_term_version_id = ltv.id and ar.party = 'creator' limit 1) as creator_hash,
+      (select ar.content_hash from acceptance_record ar
+        where ar.license_term_version_id = ltv.id and ar.party = 'buyer' limit 1) as buyer_hash
     from licensed_asset la
     join creator c            on c.id = la.creator_id
     join license_term lt      on lt.licensed_asset_id = la.id
@@ -209,6 +214,8 @@ export async function loadEvaluationInputs(
         contractTerminatedAt: r.contract_terminated_at ? iso(r.contract_terminated_at) : null,
         acceptedByCreator: Number(r.creator_accepted) > 0,
         acceptedByBuyer: Number(r.buyer_accepted) > 0,
+        acceptanceHashCreator: r.creator_hash ? String(r.creator_hash) : null,
+        acceptanceHashBuyer: r.buyer_hash ? String(r.buyer_hash) : null,
       },
       compiledControls: controls,
       authorization: {

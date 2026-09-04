@@ -145,7 +145,10 @@ export async function loadCoverageInputForAdKey(
   const acceptanceRows = await sql<Record<string, unknown>[]>`
     select
       (select count(*) from acceptance_record where license_term_version_id = ${String(ltv.id)} and party = 'creator') as creator_accepted,
-      (select count(*) from acceptance_record where license_term_version_id = ${String(ltv.id)} and party = 'buyer') as buyer_accepted
+      (select count(*) from acceptance_record where license_term_version_id = ${String(ltv.id)} and party = 'buyer') as buyer_accepted,
+      -- Counting rows is not enough: both parties must have signed the SAME snapshot of the terms.
+      (select content_hash from acceptance_record where license_term_version_id = ${String(ltv.id)} and party = 'creator' limit 1) as creator_hash,
+      (select content_hash from acceptance_record where license_term_version_id = ${String(ltv.id)} and party = 'buyer' limit 1) as buyer_hash
   `;
   const acc = acceptanceRows[0];
 
@@ -200,6 +203,8 @@ export async function loadCoverageInputForAdKey(
       contractTerminatedAt: ltv.contract_terminated_at ? iso(ltv.contract_terminated_at) : null,
       acceptedByCreator: Number(acc?.creator_accepted ?? 0) > 0,
       acceptedByBuyer: Number(acc?.buyer_accepted ?? 0) > 0,
+      acceptanceHashCreator: acc?.creator_hash ? String(acc.creator_hash) : null,
+      acceptanceHashBuyer: acc?.buyer_hash ? String(acc.buyer_hash) : null,
     },
     compiledControls,
     authorization: ag

@@ -52,6 +52,7 @@ export const ReasonCode = z.enum([
   'evidence_malformed',
   'evaluator_failed',
   'one_sided_only',
+  'acceptance_terms_mismatch',
   'outside_window',
   'destination_mismatch',
   'asset_lineage_mismatch',

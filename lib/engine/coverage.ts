@@ -54,6 +54,13 @@ export interface EvaluationInput {
     contractTerminatedAt: string | null;
     acceptedByCreator: boolean;
     acceptedByBuyer: boolean;
+    /**
+     * sha256 of the exact terms each party accepted. Counting two acceptance ROWS is not enough:
+     * if the creator signed one snapshot and the buyer signed another (mid-amendment, say), there
+     * is no meeting of minds and nothing was actually agreed. Null when that party has not accepted.
+     */
+    acceptanceHashCreator: string | null;
+    acceptanceHashBuyer: string | null;
   };
 
   compiledControls: readonly CompiledControl[];
@@ -151,20 +158,32 @@ export function evaluateCoverage(input: EvaluationInput, asOf: DemoInstant): Cov
     });
   }
 
-  // ---- 1. the agreement actually exists ----------------------------------
+  // ---- 1. the agreement actually exists, on the SAME terms ----------------
   {
-    const both = input.licenseTermVersion.acceptedByCreator && input.licenseTermVersion.acceptedByBuyer;
+    const ltv = input.licenseTermVersion;
+    const both = ltv.acceptedByCreator && ltv.acceptedByBuyer;
+    // Both hashes present and equal = the two parties accepted the same snapshot.
+    const sameTerms =
+      ltv.acceptanceHashCreator !== null &&
+      ltv.acceptanceHashBuyer !== null &&
+      ltv.acceptanceHashCreator === ltv.acceptanceHashBuyer;
+    const mismatch = both && !sameTerms;
+
     const reasons: ReasonCode[] = [];
     if (!both) reasons.push('one_sided_only');
+    if (mismatch) reasons.push('acceptance_terms_mismatch');
+
     edges.push({
       id: edgeId(N.clause, N.term, 'term_accepted_by_both_parties'),
       from: N.clause, to: N.term, predicate: 'term_accepted_by_both_parties',
-      state: both ? 'satisfied' : 'broken',
-      reasonCodes: both ? [] : reasons,
+      state: both && sameTerms ? 'satisfied' : 'broken',
+      reasonCodes: reasons,
       evidenceRefs: [], claimKeys: [], sourceClauseId: null,
-      explain: both
-        ? 'Both the creator and the advertiser have an acceptance record on this term version.'
-        : 'A term version accepted by only one party licenses nothing.',
+      explain: mismatch
+        ? 'Both parties signed, but they signed DIFFERENT snapshots of the terms — the content hashes do not match. Two signatures on two different documents are not an agreement.'
+        : both
+          ? 'Both the creator and the advertiser accepted the same terms, and the content hashes match.'
+          : 'A term version accepted by only one party licenses nothing.',
     });
   }
 

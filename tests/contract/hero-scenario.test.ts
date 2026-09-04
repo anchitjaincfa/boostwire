@@ -74,6 +74,9 @@ function baseInput(over: Partial<EvaluationInput> = {}): EvaluationInput {
       contractTerminatedAt: null,
       acceptedByCreator: true,
       acceptedByBuyer: true,
+      // Both parties signed the SAME snapshot; a mismatch is tested separately below.
+      acceptanceHashCreator: 'a'.repeat(64),
+      acceptanceHashBuyer: 'a'.repeat(64),
     },
     compiledControls: CONTROLS,
     authorization: { id: AUTH_ID, method: 'spark_code', platformRevokedAt: null },
@@ -430,5 +433,42 @@ describe('agreeing on the authorization window is not the same as delivering ins
     )!;
     // Not `broken`: one-sided evidence is not proof of a violation.
     expect(edge.state).toBe('unproven');
+  });
+});
+
+describe('two signatures on two different documents are not an agreement', () => {
+  // Found by an adversarial review of the integrated code: the engine counted acceptance ROWS, so
+  // a creator who signed one snapshot and a buyer who signed another (mid-amendment, say) together
+  // unlocked release, despite there being no meeting of minds.
+  it('BREAKS when the two acceptance content hashes differ', () => {
+    const asOf = at('2026-09-10T12:00:00.000Z');
+    const input = baseInput({
+      licenseTermVersion: {
+        ...baseInput().licenseTermVersion,
+        acceptanceHashCreator: 'a'.repeat(64),
+        acceptanceHashBuyer: 'b'.repeat(64),
+      },
+    });
+    const edge = evaluateCoverage(input, asOf).edges.find(
+      (e) => e.predicate === 'term_accepted_by_both_parties',
+    )!;
+    expect(edge.state).toBe('broken');
+    expect(edge.reasonCodes).toContain('acceptance_terms_mismatch');
+  });
+
+  it('BREAKS when only one party has accepted at all', () => {
+    const asOf = at('2026-09-10T12:00:00.000Z');
+    const input = baseInput({
+      licenseTermVersion: {
+        ...baseInput().licenseTermVersion,
+        acceptedByBuyer: false,
+        acceptanceHashBuyer: null,
+      },
+    });
+    const edge = evaluateCoverage(input, asOf).edges.find(
+      (e) => e.predicate === 'term_accepted_by_both_parties',
+    )!;
+    expect(edge.state).toBe('broken');
+    expect(edge.reasonCodes).toContain('one_sided_only');
   });
 });

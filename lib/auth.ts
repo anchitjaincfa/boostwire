@@ -23,7 +23,12 @@ const scrypt = promisify(_scrypt) as (p: string, s: Buffer, k: number) => Promis
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const INVITE_TTL_MS = 30 * 60 * 1000;
-/** Step-up is short by design: it authorises one reveal, not a session. */
+/**
+ * Step-up is short by design AND single-use: it authorises ONE reveal, not a session and not a
+ * window of reveals. The route clears `session.step_up_at` immediately after a successful reveal,
+ * so a second reveal needs a fresh challenge. Without that, one re-auth silently licensed unlimited
+ * reveals for three minutes.
+ */
 export const STEP_UP_TTL_MS = 3 * 60 * 1000;
 
 export type Role = 'admin' | 'operator' | 'creator' | 'buyer';
@@ -84,7 +89,9 @@ export type RevealDenial =
   | 'not_destination_member'
   | 'licence_not_accepted'
   | 'step_up_required'
-  | 'blocked_by_incident';
+  | 'blocked_by_incident'
+  | 'handoff_revoked'
+  | 'authorization_revoked';
 
 export interface RevealContext {
   session: Session | null;
@@ -94,6 +101,13 @@ export interface RevealContext {
   /** A SEV-0 incident freezes every credential reveal on the deal. */
   blockingIncidentSeverities: readonly string[];
   isMember: boolean;
+  /**
+   * Both were previously LOADED but not CONSULTED, which meant a revoked handoff or a revoked
+   * platform grant still released a credential. Revocation is the whole point of the product;
+   * it has to gate the one action that hands the credential out.
+   */
+  handoffState: 'issued' | 'revealed' | 'awaiting_verification' | 'import_verified' | 'revoked';
+  authorizationRevokedAt: string | null;
 }
 
 /**
@@ -106,6 +120,8 @@ export function authorizeReveal(ctx: RevealContext, now: WallInstant = systemWal
 } {
   if (!ctx.session) return { allowed: false, denial: 'not_authenticated' };
   if (!ctx.isMember) return { allowed: false, denial: 'not_destination_member' };
+  if (ctx.handoffState === 'revoked') return { allowed: false, denial: 'handoff_revoked' };
+  if (ctx.authorizationRevokedAt !== null) return { allowed: false, denial: 'authorization_revoked' };
   if (!ctx.licenceAcceptedByBothParties) return { allowed: false, denial: 'licence_not_accepted' };
   if (ctx.blockingIncidentSeverities.includes('SEV_0') || ctx.blockingIncidentSeverities.includes('SEV_1')) {
     return { allowed: false, denial: 'blocked_by_incident' };
@@ -126,6 +142,10 @@ export const DENIAL_MESSAGE: Record<RevealDenial, string> = {
   licence_not_accepted:
     'The licence has not been accepted by both the creator and the advertiser. Nothing can be released until it is.',
   step_up_required: 'Confirm your password again to reveal this authorization.',
+  handoff_revoked:
+    'This handoff has been revoked. Nothing further can be released against it — ask the desk to issue a new one.',
+  authorization_revoked:
+    'The creator has revoked this platform authorization. The credential would no longer work, and releasing it would misrepresent the rights position.',
   blocked_by_incident:
     'An open rights incident is blocking release on this deal. Resolve it before revealing the authorization.',
 };
