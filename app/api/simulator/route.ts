@@ -32,6 +32,8 @@ export async function POST(request: Request) {
   if (!guardSql) return NextResponse.json({ error: 'not connected' }, { status: 503 });
   const guard = await requireOperator(guardSql, request);
   if (!guard.ok) return guard.response;
+  // Attribute the mutation: 'who advanced the clock' has to be answerable.
+  try { await auditOperatorAction(guardSql, DEMO_TENANT_ID, guard.identity, 'simulator.invoked', {}); } catch {}
   let body: unknown;
   try {
     body = await request.json();

@@ -342,7 +342,7 @@ export function ImportVerificationForm({ handoffId, defaultObservedAt }: { hando
   if (state === "done") {
     return (
       <Callout tone="success" title="Attestation recorded">
-        Thanks — refresh to see this reflected against the creator's attestation below. Boostwire only marks a
+        Thanks — refresh to see this reflected against the creator’s attestation below. Boostwire only marks a
         claim corroborated once both sides agree AND both are still fresh.
       </Callout>
     );

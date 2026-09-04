@@ -44,7 +44,7 @@ export interface CorrelatedIncident {
  * filed as "licence ended". The operator then gets the wrong title, the wrong remediation scope and
  * the wrong runbook. So the reason codes and the boundary DIRECTION disambiguate.
  */
-function rootCauseFor(edge: CoverageEdge, input: EvaluationInput, asOf: DemoInstant): RootCauseCode {
+function rootCauseFor(edge: CoverageEdge, input: EvaluationInput): RootCauseCode {
   const has = (r: ReasonCode) => edge.reasonCodes.includes(r);
 
   switch (edge.predicate) {
@@ -290,7 +290,7 @@ export function correlate(
   const byFingerprint = new Map<string, { root: RootCauseCode; edges: CoverageEdge[]; fpi: FingerprintInput }>();
 
   for (const edge of failing) {
-    const root = rootCauseFor(edge, input, asOf);
+    const root = rootCauseFor(edge, input);
     const fpi: FingerprintInput = {
       fingerprintVersion: FINGERPRINT_VERSION,
       tenantId: input.tenantId,

@@ -36,7 +36,7 @@ export function CounterForm({ token, suggestedUsd }: { token: string; suggestedU
   }
 
   if (state === "done") {
-    return <Callout tone="info" title="Counter sent">Refresh to see the offer's updated state.</Callout>;
+    return <Callout tone="info" title="Counter sent">Refresh to see the offer’s updated state.</Callout>;
   }
 
   return (

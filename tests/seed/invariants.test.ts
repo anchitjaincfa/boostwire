@@ -137,7 +137,7 @@ describe('target volume', () => {
   it('deals exist across every stage', () => {
     const stages = new Set(Object.values(corpus.meta.dealStageByAssetId));
     for (const s of ['screened', 'offered', 'accepted', 'authorized', 'imported', 'delivered', 'expired']) {
-      expect(stages.has(s as any)).toBe(true);
+      expect(stages.has(s as (typeof STAGES)[number])).toBe(true);
     }
   });
 
@@ -1128,7 +1128,7 @@ describe('hero scenario', () => {
     const asOf = (wrongBuyerClaim.observed_at as string) as DemoInstant;
     const attestations: Attestation[] = [creatorClaim, wrongBuyerClaim].map((a) => ({
       id: a.id, tenantId: a.tenant_id, subjectType: a.subject_type, subjectId: a.subject_id,
-      claimKey: a.claim_key as any, normalizedValue: a.normalized_value, attestingParty: a.attesting_party,
+      claimKey: a.claim_key as ClaimKey, normalizedValue: a.normalized_value, attestingParty: a.attesting_party,
       attestorId: a.attestor_id, recordedByActorId: a.recorded_by_actor_id, method: a.method,
       evidenceRef: a.evidence_ref, observedAt: a.observed_at, recordedAt: a.recorded_at,
       supersedesId: a.supersedes_id, revokedAt: a.revoked_at,
@@ -1161,7 +1161,7 @@ describe('hero scenario', () => {
     expect(dupIncidents.length).toBe(1);
     const findings = corpus.incidentFindings.filter((f) => f.incident_id === dupIncidents[0].id);
     expect(findings.length).toBe(2);
-    const campaignIds = new Set(findings.map((f) => (f.payload as any).campaignId));
+    const campaignIds = new Set(findings.map((f) => (f.payload as Record<string, unknown>).campaignId));
     expect(campaignIds.size).toBe(2); // two DIFFERENT campaigns
 
     // Prove the dedupe rule directly: two findings with different ad ids but the SAME
@@ -1200,7 +1200,7 @@ describe('the other two curated SEV-0 incidents', () => {
     expect(inc.severity).toBe('SEV_0');
     expect(inc.exposure_predicates).toContain('confirmed_wrong_account_redemption');
     const finding = corpus.incidentFindings.find((f) => f.incident_id === inc.id)!;
-    const payload = finding.payload as any;
+    const payload = finding.payload as Record<string, unknown>;
     expect(payload.authorizedAdAccountIds.includes(payload.observedAdAccountId)).toBe(false);
     expect(inc.state).toBe('resolved');
   });
