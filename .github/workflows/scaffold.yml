@@ -59,6 +59,8 @@ jobs:
           npm pkg set dependencies.clsx="2.1.1"
           npm pkg set dependencies.tailwind-merge="3.6.0"
           npm pkg set devDependencies.vitest="5.0.0"
+          # create-next-app pins @types/node@^20; vite@8 needs >=22.12 and vitest@5 needs ^22||>=24
+          npm pkg set devDependencies."@types/node"="22.20.1"
           npm pkg set scripts.typegen="next typegen"
           npm pkg set scripts.typecheck="next typegen && tsc --noEmit"
           npm pkg set scripts.test="vitest run"
