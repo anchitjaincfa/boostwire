@@ -169,7 +169,10 @@ export function buildCurated(
 
     const licenseTermId = cid('hero.licenseterm');
     const windowStartMs = daysAgo(75);
-    const windowEndMs = windowStartMs + 30 * DAY_MS; // the FULL 30-day grant
+    // INCLUSIVE END: a 30-day grant running from day 0 ends on day 29, not day 30. Adding 30 days
+    // to an end_inclusive window produces 31 days — the exact off-by-one the three-clock model
+    // exists to make visible, and it was sitting in the hero scenario.
+    const windowEndMs = windowStartMs + 29 * DAY_MS; // the FULL 30-day grant, inclusive of both ends
     const windowStartBare = bare(windowStartMs);
     const windowEndBare = bare(windowEndMs);
     corpus.licenseTerms.push({

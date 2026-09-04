@@ -62,7 +62,20 @@ export function simulateMetrics(input: MetricSimInput): MetricSimResult {
     .filter(() => chance(rng, 0.82)) // ~18% of scheduled points are simply missing
     .sort((a, b) => a - b);
   if (scheduleFractions.length === 0) scheduleFractions.push(1.0);
-  if (scheduleFractions[scheduleFractions.length - 1] < 0.98) scheduleFractions.push(1.0);
+  // PLATEAU. Previously a 1.0 fraction was appended unconditionally, so every post — however old —
+  // had an observation right up to `now`, and nothing ever went quiet. Real old posts stop being
+  // re-observed: only recent ones are still being watched closely.
+  const isOldPost = ageMs > 60 * 86_400_000;
+  const lastFrac = scheduleFractions[scheduleFractions.length - 1];
+  if (isOldPost) {
+    // Stop observing somewhere in the last third of its life, leaving a real gap since `now`.
+    const stopAt = clamp(0.62 + jitter(rng, 0.12), 0.5, 0.93);
+    const trimmed = scheduleFractions.filter((f) => f <= stopAt);
+    scheduleFractions.length = 0;
+    scheduleFractions.push(...(trimmed.length >= 2 ? trimmed : [0.05, stopAt]));
+  } else if (lastFrac < 0.98) {
+    scheduleFractions.push(1.0);
+  }
 
   const snapshots: PostMetricSnapshotRow[] = [];
 

@@ -546,7 +546,10 @@ function buildDeal(params: {
   // --- imported ---------------------------------------------------------------------------
   const importedAtMs = businessNudge(rng, authorizedAtMs + responseDelayMs(rng, 40));
   const artifactId = uuidFrom(idRng);
-  const artifactFilename = `ads-manager-export_${destination.legalEntity.toLowerCase().replace(/[^a-z0-9]+/g, '-')}_${new Date(importedAtMs).toISOString().slice(0, 10)}.csv`;
+  // Include the asset's short id: destination + date alone COLLIDES whenever one advertiser
+  // imports two deals on the same day, and reusing an evidence filename across scenarios is
+  // exactly the tell that exposes a synthetic corpus.
+  const artifactFilename = `ads-manager-export_${destination.legalEntity.toLowerCase().replace(/[^a-z0-9]+/g, '-')}_${new Date(importedAtMs).toISOString().slice(0, 10)}_${asset.row.id.slice(0, 8)}.csv`;
   result.evidenceArtifacts.push({
     id: artifactId, tenant_id: tenantId, sha256: sha256(`${artifactFilename}:${asset.row.id}`),
     filename: artifactFilename, content_type: 'text/csv', byte_size: int(rng, 900, 40_000),
