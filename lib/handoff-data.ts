@@ -349,25 +349,38 @@ export async function storeEvidenceArtifact(
   return row.id;
 }
 
-/** Writes the transactional outbox row the contract requires alongside any coverage-affecting mutation. */
+/**
+ * Writes the transactional outbox row AND its evaluation job.
+ *
+ * Two things this function must not do, both found by an adversarial review:
+ *
+ *  - Write an outbox row without a job. That is a DROPPED event: nothing ever evaluates it, so
+ *    after a buyer verifies an import the coverage graph keeps showing the pre-import answer
+ *    forever. There is no periodic full sweep to catch it later.
+ *  - Swallow the failure. If the event cannot be recorded, the caller's mutation has changed
+ *    coverage with nothing scheduled to notice, and silence is the worst possible outcome for a
+ *    product whose entire claim is that it keeps watching.
+ */
 export async function writeOutboxEvent(
   sql: Sql,
   input: { tenantId: string; type: string; scopeAssetIds: string[]; payload: Record<string, unknown>; evaluateAsOf: string },
 ): Promise<void> {
-  try {
-    const payloadJson = jsonbParam(input.payload ?? {});
-    await sql`
-      insert into outbox_event (tenant_id, type, scope_asset_ids, payload, evaluate_as_of)
-      values (
-        ${input.tenantId}, ${input.type}, ${sql.array(input.scopeAssetIds)}::uuid[],
-        ${payloadJson}::text::jsonb, ${input.evaluateAsOf}
-      )
-    `;
-  } catch {
-    // The evaluator will still pick up the underlying state change on its next full sweep;
-    // never let an outbox-write failure block the buyer/creator action that triggered it.
-  }
+  const [event] = await sql<{ id: string }[]>`
+    insert into outbox_event (tenant_id, type, scope_asset_ids, payload, evaluate_as_of)
+    values (
+      ${input.tenantId}, ${input.type}, ${sql.array(input.scopeAssetIds)}::uuid[],
+      ${jsonbParam(input.payload ?? {})}::text::jsonb, ${input.evaluateAsOf}
+    )
+    returning id
+  `;
+  // `returning id` rather than re-reading the newest row: two concurrent writers would otherwise
+  // both attach their job to whichever row happened to land last.
+  await sql`
+    insert into evaluation_job (event_id, tenant_id)
+    values (${event.id}, ${input.tenantId})
+  `;
 }
+
 
 export function toManifestRow(h: HandoffView, buyerWindow: { start: string | null; end: string | null }): LaunchManifestRow {
   return {

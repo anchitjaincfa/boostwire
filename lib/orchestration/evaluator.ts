@@ -20,6 +20,7 @@ import type { Sql } from 'postgres';
 import { evaluateCoverage, type EvaluationInput } from '@/lib/engine/coverage';
 import { correlate, type CorrelatedIncident } from '@/lib/engine/correlate';
 import { shouldRenotify, type Incident } from '@/lib/contract/incident';
+import { slaFor } from '@/lib/contract/attestation';
 import { backoffMs, LEASE_MS, nextBoundaries, type OutboxEventType } from '@/lib/contract/events';
 import { resolveWindow } from '@/lib/contract/time';
 import { jsonbParam } from '@/lib/db';
@@ -61,19 +62,25 @@ export async function enqueue(
  * Claim a batch of pending jobs with a WALL-clock lease.
  * Wall, not demo: advancing the simulator must never expire a lease or a session.
  */
-export async function claimJobs(sql: Sql, wall: WallClock, limit = 10) {
+export async function claimJobs(sql: Sql, wall: WallClock, limit = 10, demoNow?: string) {
   const leaseUntil = new Date(Date.parse(wall.now()) + LEASE_MS).toISOString();
+  // A boundary job is SCHEDULED for the instant a licence ends. Claiming it the moment it is
+  // created would evaluate the future as though it were now, and then mark it done — so the real
+  // boundary would pass with nothing left to notice it. Only claim jobs that are actually due.
+  const dueAt = demoNow ?? wall.now();
   return sql<
     { id: string; event_id: string; tenant_id: string; attempts: number; max_attempts: number }[]
   >`
     update evaluation_job j
        set state = 'claimed', claimed_until = ${leaseUntil}, attempts = j.attempts + 1
      where j.id in (
-       select id from evaluation_job
-        where state = 'pending'
-           or (state = 'claimed' and claimed_until < ${wall.now()})
-           or (state = 'failed' and attempts < max_attempts)
-        order by created_at
+       select j2.id from evaluation_job j2
+         join outbox_event e on e.id = j2.event_id
+        where e.evaluate_as_of <= ${dueAt}
+          and (j2.state = 'pending'
+               or (j2.state = 'claimed' and j2.claimed_until < ${wall.now()})
+               or (j2.state = 'failed' and j2.attempts < j2.max_attempts))
+        order by e.evaluate_as_of, j2.created_at
         limit ${limit}
         for update skip locked
      )
@@ -115,8 +122,10 @@ export async function runJob(deps: EvaluatorDeps, jobId: string): Promise<Evalua
         ...nextBoundaries({
           licenseEndsMs: safeEnd(input),
           authorizationEndsMs: null,
+          // Use the CONTRACT's per-claim, per-party SLA. Hard-coding 30 days meant a
+          // buyer's 2-day delivery attestation was never scheduled to go stale.
           evidenceStaleAtMs: input.attestations.map(
-            (a) => Date.parse(a.observedAt) + 30 * 86_400_000,
+            (a) => Date.parse(a.observedAt) + slaFor(a.claimKey, a.attestingParty),
           ),
           runbookDeadlineMs: null,
           nowMs: Date.parse(asOf),
@@ -124,7 +133,12 @@ export async function runJob(deps: EvaluatorDeps, jobId: string): Promise<Evalua
       );
     }
 
-    const result = await reconcile(sql, job.tenant_id, correlated, asOf);
+    // The subjects this job is entitled to resolve: exactly what it evaluated.
+    const evaluatedSubjectIds = [
+      ...new Set(correlated.map((c) => c.fingerprintInput.governedSubjectId)),
+      ...inputs.map((i) => i.licensedAssetId),
+    ];
+    const result = await reconcile(sql, job.tenant_id, correlated, asOf, evaluatedSubjectIds);
 
     // Schedule the NEXT boundary only — re-evaluation will schedule the one after it.
     let scheduled = 0;
@@ -186,11 +200,19 @@ async function reconcile(
   tenantId: string,
   correlated: readonly CorrelatedIncident[],
   asOf: DemoInstant,
+  /** The governed subjects this job actually evaluated — the auto-resolve blast radius. */
+  evaluatedSubjectIds: readonly string[],
 ): Promise<Omit<EvaluationResult, 'boundariesScheduled'>> {
   let opened = 0, updated = 0, resolved = 0, renotified = 0;
   const seen = new Set<string>();
 
-  for (const c of correlated) {
+  // MERGE by fingerprint before writing. `correlate()` runs per observed ad, so two ads sharing a
+  // root cause produce two CorrelatedIncidents with the same fingerprint. Writing them in sequence
+  // let the last one win, which could DOWNGRADE severity (a live ad's SEV-0 overwritten by a
+  // deleted ad's SEV-2) and drop the other's findings.
+  const merged = mergeByFingerprint(correlated);
+
+  for (const c of merged) {
     seen.add(c.fingerprint);
     const [existing] = await sql<Incident[]>`
       select * from incident where tenant_id = ${tenantId} and fingerprint = ${c.fingerprint}
@@ -199,9 +221,11 @@ async function reconcile(
     if (!existing) {
       const [row] = await sql<{ id: string }[]>`
         insert into incident (tenant_id, fingerprint, root_cause_code, severity, state, title,
-                              opened_at, safe_through, exposure_predicates)
+                              opened_at, safe_through, exposure_predicates,
+                              governed_subject_type, governed_subject_id)
         values (${tenantId}, ${c.fingerprint}, ${c.rootCauseCode}, ${c.severity}, 'new', ${c.title},
-                ${asOf}, ${c.safeThrough}, ${sql.array(c.exposurePredicates)})
+                ${asOf}, ${c.safeThrough}, ${sql.array(c.exposurePredicates)},
+                ${c.fingerprintInput.governedSubjectType}, ${c.fingerprintInput.governedSubjectId})
         returning id
       `;
       await insertFindings(sql, row.id, c);
@@ -232,13 +256,19 @@ async function reconcile(
   }
 
   // Anything previously open whose root cause no longer reproduces is resolved BY EVIDENCE.
-  // SEV-0 is excluded: it stays visible until stop/delete evidence exists, never auto-closes.
-  const closed = await sql<{ id: string }[]>`
+  //
+  // CRITICALLY, this is scoped to the subjects this job actually evaluated. Without that clause a
+  // job evaluating asset A would close every open incident about asset B, simply because B's
+  // fingerprint did not appear in A's results — silently clearing the queue.
+  //
+  // SEV-0 is excluded regardless: it stays visible until stop/delete evidence exists.
+  const closed = evaluatedSubjectIds.length === 0 ? [] : await sql<{ id: string }[]>`
     update incident
        set state = 'resolved', resolved_at = ${asOf}
      where tenant_id = ${tenantId}
        and state <> 'resolved'
        and severity <> 'SEV_0'
+       and governed_subject_id = any(${sql.array([...evaluatedSubjectIds])}::text[])
        and fingerprint <> all(${sql.array([...seen])}::text[])
     returning id
   `;
@@ -247,18 +277,53 @@ async function reconcile(
   return { opened, updated, resolved, renotified };
 }
 
+/**
+ * Collapse per-ad results that share a fingerprint into one incident, keeping the WORST severity
+ * and the union of findings and exposure predicates.
+ */
+function mergeByFingerprint(correlated: readonly CorrelatedIncident[]): CorrelatedIncident[] {
+  const rank: Record<string, number> = { SEV_3: 0, SEV_2: 1, SEV_1: 2, SEV_0: 3 };
+  const byFp = new Map<string, CorrelatedIncident>();
+
+  for (const c of correlated) {
+    const existing = byFp.get(c.fingerprint);
+    if (!existing) {
+      byFp.set(c.fingerprint, { ...c, findings: [...c.findings], exposurePredicates: [...c.exposurePredicates] });
+      continue;
+    }
+    const worse = rank[c.severity] > rank[existing.severity];
+    const seenDetectors = new Set(existing.findings.map((f) => f.detectorId));
+    byFp.set(c.fingerprint, {
+      ...existing,
+      severity: worse ? c.severity : existing.severity,
+      title: worse ? c.title : existing.title,
+      exposurePredicates: [...new Set([...existing.exposurePredicates, ...c.exposurePredicates])],
+      findings: [...existing.findings, ...c.findings.filter((f) => !seenDetectors.has(f.detectorId))],
+      // The earliest boundary is the binding one.
+      safeThrough:
+        existing.safeThrough === null ? c.safeThrough
+        : c.safeThrough === null ? existing.safeThrough
+        : Date.parse(c.safeThrough) < Date.parse(existing.safeThrough) ? c.safeThrough : existing.safeThrough,
+    });
+  }
+  return [...byFp.values()];
+}
+
 async function insertFindings(sql: Sql, incidentId: string, c: CorrelatedIncident): Promise<number> {
   let inserted = 0;
   for (const f of c.findings) {
-    const rows = await sql<{ id: string }[]>`
+    // `xmax = 0` distinguishes a genuine INSERT from an UPDATE. The previous version returned a
+    // row either way, so `newFindingCount > 0` was always true and every single evaluation
+    // re-notified as "scope expanded" — the exact alert fatigue the incident model exists to avoid.
+    const rows = await sql<{ was_insert: boolean }[]>`
       insert into incident_finding (incident_id, detector_id, summary, payload, observed_at)
       values (${incidentId}, ${f.detectorId}, ${f.summary},
               ${jsonbParam(f.payload)}::text::jsonb, ${f.observedAt})
       on conflict (incident_id, detector_id) do update
         set summary = excluded.summary, payload = excluded.payload, observed_at = excluded.observed_at
-      returning (xmax = 0) as id
+      returning (xmax = 0) as was_insert
     `;
-    if (rows.length > 0) inserted++;
+    if (rows[0]?.was_insert === true) inserted++;
   }
   return inserted;
 }
