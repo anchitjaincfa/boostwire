@@ -358,3 +358,77 @@ describe('platform revocation vs contractual termination are distinct', () => {
       .toBe('satisfied');
   });
 });
+
+describe('agreeing on the authorization window is not the same as delivering inside it', () => {
+  // Found by an adversarial review of the INTEGRATED code: the authorization edge proved that both
+  // parties agreed on the window values, but never compared the observed delivery interval against
+  // them. An ad that ran after the grant lapsed therefore read as `satisfied` purely because the
+  // two sides agreed on when it lapsed.
+  const corroborated = (endValue: string) => [
+    attestation({ id: 'w1', attestingParty: 'creator', claimKey: 'authorization.window_start',
+      normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-20T00:00:00.000Z' }),
+    attestation({ id: 'w2', attestingParty: 'buyer', claimKey: 'authorization.window_start',
+      normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-20T00:00:00.000Z' }),
+    attestation({ id: 'w3', attestingParty: 'creator', claimKey: 'authorization.window_end',
+      normalizedValue: endValue, observedAt: '2026-09-20T00:00:00.000Z' }),
+    attestation({ id: 'w4', attestingParty: 'buyer', claimKey: 'authorization.window_end',
+      normalizedValue: endValue, observedAt: '2026-09-20T00:00:00.000Z' }),
+  ];
+
+  it('BREAKS when corroborated dates show delivery ran past the granted window', () => {
+    const asOf = at('2026-09-22T00:00:00.000Z');
+    const input = baseInput({
+      // Both sides agree the grant ended Sep 8 — and the ad delivered until Sep 15.
+      attestations: corroborated('2026-09-08T00:00:00.000Z'),
+      observedAd: {
+        ...baseInput().observedAd,
+        firstDeliveredAt: '2026-09-05T00:00:00.000Z',
+        lastDeliveredAt: '2026-09-15T00:00:00.000Z',
+      },
+    });
+    const edge = evaluateCoverage(input, asOf).edges.find(
+      (e) => e.predicate === 'delivery_within_authorization_window',
+    )!;
+    expect(edge.state).toBe('broken');
+    expect(edge.reasonCodes).toContain('outside_window');
+  });
+
+  it('stays satisfied when delivery is genuinely inside the corroborated window', () => {
+    const asOf = at('2026-09-22T00:00:00.000Z');
+    const input = baseInput({
+      attestations: corroborated('2026-09-30T00:00:00.000Z'),
+      observedAd: {
+        ...baseInput().observedAd,
+        firstDeliveredAt: '2026-09-05T00:00:00.000Z',
+        lastDeliveredAt: '2026-09-15T00:00:00.000Z',
+      },
+    });
+    const edge = evaluateCoverage(input, asOf).edges.find(
+      (e) => e.predicate === 'delivery_within_authorization_window',
+    )!;
+    expect(edge.state).toBe('satisfied');
+  });
+
+  it('an UNPROVEN window can never be used to conclude delivery was out of bounds', () => {
+    const asOf = at('2026-09-22T00:00:00.000Z');
+    const input = baseInput({
+      // Only the creator attests, so nothing is corroborated.
+      attestations: [
+        attestation({ id: 'w1', attestingParty: 'creator', claimKey: 'authorization.window_start',
+          normalizedValue: '2026-09-01T00:00:00.000Z', observedAt: '2026-09-20T00:00:00.000Z' }),
+        attestation({ id: 'w3', attestingParty: 'creator', claimKey: 'authorization.window_end',
+          normalizedValue: '2026-09-08T00:00:00.000Z', observedAt: '2026-09-20T00:00:00.000Z' }),
+      ],
+      observedAd: {
+        ...baseInput().observedAd,
+        firstDeliveredAt: '2026-09-05T00:00:00.000Z',
+        lastDeliveredAt: '2026-09-15T00:00:00.000Z',
+      },
+    });
+    const edge = evaluateCoverage(input, asOf).edges.find(
+      (e) => e.predicate === 'delivery_within_authorization_window',
+    )!;
+    // Not `broken`: one-sided evidence is not proof of a violation.
+    expect(edge.state).toBe('unproven');
+  });
+});

@@ -120,8 +120,11 @@ export async function loadCreatorOffer(sql: Sql, offerId: string): Promise<Creat
   let spendCapUsd: number | null = null;
   let spendCapPresent = false;
   if (row.license_term_version_id) {
+    // The row is typed Record<string, unknown>, so narrow before binding: postgres.js will not
+    // accept an `unknown` as a query parameter.
+    const ltvId = String(row.license_term_version_id);
     const controls = await sql<{ constraint_json: unknown }[]>`
-      select constraint_json from compiled_control where license_term_version_id = ${row.license_term_version_id}
+      select constraint_json from compiled_control where license_term_version_id = ${ltvId}
     `;
     for (const c of controls) {
       const constraint = readJsonb<Constraint>(c.constraint_json, 'compiled_control.constraint_json');

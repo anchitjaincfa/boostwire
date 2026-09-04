@@ -17,12 +17,15 @@
  */
 import { getSql, jsonbParam } from '@/lib/db';
 import { assertDemoTenant, DEMO_TENANT_NAME } from '@/lib/contract/tenant';
+import type { TransactionSql } from 'postgres';
 import type { SeedCorpus } from './types';
 
 // `sql.begin()` yields a TransactionSql, which is NOT assignable to Sql. Every helper here runs
 // inside the seeding transaction, so accept whichever the caller holds.
+// NOTE: do not try to derive this from `Sql['begin']` — that signature is overloaded (its first
+// argument may be a string of transaction options), so Parameters<> picks the wrong overload.
 type Sql = ReturnType<typeof getSql>;
-type AnySql = Sql | Parameters<Parameters<Sql['begin']>[0]>[0];
+type AnySql = Sql | TransactionSql<Record<string, unknown>>;
 
 async function clearTenantData(tx: AnySql, tenantId: string): Promise<void> {
   // Children before parents. Several FKs in db/migrations/0001_core.sql and 0002_workflow.sql

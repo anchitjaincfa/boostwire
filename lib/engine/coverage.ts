@@ -27,6 +27,7 @@ import {
 import {
   type Attestation,
   type ClaimKey,
+  type EvidenceAssessment,
   assess,
   isProven,
 } from '@/lib/contract/attestation';
@@ -222,22 +223,39 @@ export function evaluateCoverage(input: EvaluationInput, asOf: DemoInstant): Cov
       input.authorization.platformRevokedAt !== null &&
       Date.parse(input.authorization.platformRevokedAt) <= atMs;
 
+    // Agreeing on the window is NOT the same as delivering inside it. Once the window is
+    // corroborated we must actually compare the observed delivery interval against it — otherwise
+    // an ad that ran a week after the authorization lapsed still reads as `satisfied` purely
+    // because both parties agree on when the authorization ended.
+    const attestedWindow = provenAuthorizationWindow(startA, endA, proven);
+    const deliveredOutside =
+      attestedWindow !== null &&
+      deliveryWindow !== null &&
+      !windowsOverlapStrictlyInside(deliveryWindow, attestedWindow);
+
     const base = stateFromEvidence({
       proven, agreement, anyStale, anyPresent,
-      // Revocation is the one thing that positively DISPROVES current authorization.
-      disprovenByFreshEvidence: revoked,
+      // Two things positively DISPROVE current authorization: the platform grant was revoked, or
+      // corroborated dates show delivery happened outside the granted window.
+      disprovenByFreshEvidence: revoked || deliveredOutside,
     });
 
     edges.push({
       id: edgeId(N.auth, N.delivery, 'delivery_within_authorization_window'),
       from: N.auth, to: N.delivery, predicate: 'delivery_within_authorization_window',
       state: base.state,
-      reasonCodes: revoked ? ['platform_revoked'] : base.reasonCodes,
+      reasonCodes: revoked
+        ? ['platform_revoked']
+        : deliveredOutside
+          ? ['outside_window']
+          : base.reasonCodes,
       evidenceRefs: evidenceRefsOf([endA, startA]),
       claimKeys: ['authorization.window_start', 'authorization.window_end'],
       sourceClauseId: null,
       explain: revoked
         ? 'The platform authorization was revoked. Revoking the authorization does not terminate the contract — those are separate facts.'
+        : deliveredOutside
+          ? 'Both parties agree on the authorization window, and the observed delivery falls OUTSIDE it. Agreement about the dates is not the same as delivering inside them.'
         : agreement === 'conflict'
           ? 'The creator and the advertiser report different authorization windows. Boostwire cannot read the platform, so this is UNPROVEN rather than proof of a violation — but it blocks launch until reconciled.'
           : proven
@@ -405,6 +423,26 @@ export function evaluateCoverage(input: EvaluationInput, asOf: DemoInstant): Cov
     asOf,
     subjectAdKey: adIdentityKey(input.observedAd),
   };
+}
+
+/**
+ * The authorization window as ATTESTED, but only when both parties are current and agree.
+ * Returns null whenever we do not have proof, so an unproven window can never be used to
+ * conclude that delivery was out of bounds.
+ */
+function provenAuthorizationWindow(
+  startA: EvidenceAssessment,
+  endA: EvidenceAssessment,
+  proven: boolean,
+): ResolvedWindow | null {
+  if (!proven) return null;
+  const startRaw = startA.creator?.attestation.normalizedValue ?? startA.buyer?.attestation.normalizedValue;
+  const endRaw = endA.creator?.attestation.normalizedValue ?? endA.buyer?.attestation.normalizedValue;
+  const startMs = Date.parse(String(startRaw));
+  const endMs = Date.parse(String(endRaw));
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return null;
+  // Attested instants are inclusive of the stated end moment.
+  return { startMs, endExclusiveMs: endMs + 1, timezone: 'UTC', endInclusive: true };
 }
 
 function observedDeliveryWindow(input: EvaluationInput, atMs: number): ResolvedWindow | null {
