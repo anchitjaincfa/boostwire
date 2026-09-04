@@ -46,7 +46,7 @@ export default function CreatorLicensePage() {
             <li><strong>Permitted geos:</strong> [country/region list]</li>
             <li><strong>Maximum spend:</strong> [dollar figure]</li>
             <li><strong>Landing page:</strong> [URL]</li>
-            <li><strong>Call to action:</strong> [e.g. "Shop now"]</li>
+            <li><strong>Call to action:</strong> [e.g. “Shop now”]</li>
           </ul>
 
           <h3>2. What this licence does not grant</h3>
@@ -59,8 +59,8 @@ export default function CreatorLicensePage() {
           <h3>3. Edits and cutdowns</h3>
           <p>
             <strong>Default: not permitted.</strong> Advertiser may only trim, caption, subtitle, or otherwise
-            edit the post for use as an ad if this section is marked "Permitted" and the specific edits allowed
-            are described here: [describe permitted edits, or state "Not permitted &mdash; must run unedited"].
+            edit the post for use as an ad if this section is marked “Permitted” and the specific edits allowed
+            are described here: [describe permitted edits, or state “Not permitted &mdash; must run unedited”].
           </p>
 
           <h3>4. Comment moderation</h3>
@@ -82,8 +82,8 @@ export default function CreatorLicensePage() {
           <h3>6. Payment</h3>
           <p>
             Advertiser pays Creator <strong>[dollar figure]</strong> for the rights described above.
-            <strong> Payment timing:</strong> [e.g. "within 5 business days of authorization delivery" or "on
-            flight start date"]. Payment is due regardless of ad performance once the authorization has been
+            <strong> Payment timing:</strong> [e.g. “within 5 business days of authorization delivery” or “on
+            flight start date“]. Payment is due regardless of ad performance once the authorization has been
             delivered and validated.
           </p>
 

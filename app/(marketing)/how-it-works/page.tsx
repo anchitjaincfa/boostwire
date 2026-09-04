@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { Container } from "@/components/ui/Container";
 import { SectionHeading } from "@/components/ui/SectionHeading";
-import { Card, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card";
 import { Callout } from "@/components/ui/Callout";
 import { EvidenceBadge } from "@/components/ui/EvidenceBadge";
 import { Table, THead, TBody, TR, TH, TD } from "@/components/ui/Table";

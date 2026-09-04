@@ -13,15 +13,15 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     a: (
       <>
         <p>
-          No. Boostwire does not connect to TikTok's, Meta's, or Google's ad or content APIs. We cannot pull
-          your ad account and confirm a flight is live on our own, and we don't claim to.
+          No. Boostwire does not connect to TikTok’s, Meta’s, or Google’s ad or content APIs. We cannot pull
+          your ad account and confirm a flight is live on our own, and we don’t claim to.
         </p>
         <p className="mt-3">
-          That's deliberate. An integration would let us assert things with more apparent confidence than we
-          actually have &mdash; a synced dashboard that says "live" can be wrong for reasons neither side
+          That’s deliberate. An integration would let us assert things with more apparent confidence than we
+          actually have &mdash; a synced dashboard that says “live” can be wrong for reasons neither side
           notices for days. Instead, Boostwire asks both the brand and the creator what they observe, grades
           how fresh and how corroborated that is, and shows you the grade instead of a false green checkmark.
-          When you see "corroborated," it means two people said the same thing recently, not that a script
+          When you see “corroborated,” it means two people said the same thing recently, not that a script
           checked a database.
         </p>
       </>
@@ -32,14 +32,14 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     a: (
       <>
         <p>
-          This is the state Boostwire is built to catch. The licence window, the platform's authorization
+          This is the state Boostwire is built to catch. The licence window, the platform’s authorization
           window, and the actual flight window are tracked separately, and a licence expiring while the flight
           is still delivering is flagged the day it happens as the most severe state the system produces:
           unlicensed advertising in progress.
         </p>
         <p className="mt-3">
           Boostwire cannot pull the ad itself &mdash; we have no platform integration. What we do is alert the
-          brand's media team and the creator at the same time, with the dates and the evidence behind them, so
+          brand’s media team and the creator at the same time, with the dates and the evidence behind them, so
           someone with account access can pause the ad or execute a re-up before more spend runs against an
           expired agreement.
         </p>

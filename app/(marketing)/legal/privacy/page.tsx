@@ -42,7 +42,7 @@ export default function PrivacyPage() {
           <p>
             Because Boostwire has no direct integration with TikTok, Meta, or Google, it does not collect
             platform login credentials, ad account access tokens, or any data pulled directly from those
-            platforms' APIs. Every platform-side fact in the product originates from something a brand or
+            platforms’ APIs. Every platform-side fact in the product originates from something a brand or
             creator user typed in, not from a scraped or synced data source.
           </p>
 
@@ -51,7 +51,7 @@ export default function PrivacyPage() {
             Information would be used to generate ranked post lists, route clearing requests, produce
             evidence-graded status for each authorization, and alert both parties when the licence,
             authorization, and flight windows diverge. It would not be sold to third parties or used to train
-            models on individual creators' content without separate, explicit consent.
+            models on individual creators’ content without separate, explicit consent.
           </p>
 
           <h2>5. Retention</h2>
