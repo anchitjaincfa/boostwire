@@ -11,8 +11,10 @@
 import { it, expect } from 'vitest';
 import { seedDatabase } from '@/lib/seed/insert';
 
+// Vitest 5 removed `it(name, fn, options)`. Options are the SECOND argument now.
 it(
   'seeds the demo corpus',
+  { timeout: 180_000 },
   async () => {
     if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set');
     const demoNow = process.env.DEMO_NOW ?? new Date().toISOString();
@@ -31,5 +33,4 @@ it(
     expect(corpus.creators.length).toBeGreaterThan(0);
     expect(corpus.licensedAssets.length).toBeGreaterThan(0);
   },
-  { timeout: 180_000 },
 );
