@@ -74,6 +74,16 @@ type AnySql = Sql | TransactionSql<Record<string, unknown>>;
 const MAGIC_LINK_TTL_MS = 30 * 60 * 1000;
 
 async function clearTenantData(tx: AnySql, tenantId: string): Promise<void> {
+  // Orchestration queue tables first. This seed never WRITES evaluation_job/outbox_event rows
+  // (that is the live evaluator's job, lib/orchestration/evaluator.ts — owned elsewhere), but a
+  // reset must still clear any that are already there: otherwise a pending evaluation_job left
+  // over from before the reset references a NOW-DELETED asset id, and then runs against the
+  // freshly seeded corpus instead. evaluation_job.event_id references outbox_event(id) — delete
+  // the child before the parent even though it happens to be ON DELETE CASCADE, so this does not
+  // silently start relying on cascade behavior nothing else in this file does.
+  await tx`delete from evaluation_job where tenant_id = ${tenantId}`;
+  await tx`delete from outbox_event where tenant_id = ${tenantId}`;
+
   // Children before parents — the EXACT REVERSE of the insert order documented at the top of
   // this file. Several FKs in db/migrations/0001_core.sql and 0002_workflow.sql are RESTRICT or
   // the Postgres default NO ACTION rather than CASCADE, so a bare `delete from tenant` would
@@ -308,6 +318,57 @@ export async function insertCorpus(corpus: SeedCorpus): Promise<void> {
     const rows = await sql<{ id: string; slug: string }[]>`select id, slug from tenant where id = ${id}`;
     return rows[0] ?? null;
   });
+
+  await assertSeedIntegrity(sql, corpus.tenant.id);
+}
+
+/**
+ * Post-insert sanity check — a cheap query against what was ACTUALLY written, not just what the
+ * in-memory corpus intended. Catches a class of bug the in-memory invariant tests structurally
+ * cannot: a mapping mistake in insert.ts itself (wrong/omitted column) between a row that was
+ * correct in `generate()`'s output and what actually landed in Postgres. Failing loudly here
+ * beats discovering it in the UI.
+ */
+async function assertSeedIntegrity(sql: Sql, tenantId: string): Promise<void> {
+  const [scope] = await sql<{ n: number }[]>`
+    select count(*)::int as n from incident
+     where tenant_id = ${tenantId}
+       and (governed_subject_type is null or governed_subject_id is null)
+  `;
+  if ((scope?.n ?? 0) > 0) {
+    throw new Error(
+      `seed integrity: ${scope!.n} incident row(s) for tenant ${tenantId} are missing governed_subject_type/governed_subject_id ` +
+        `(db/migrations/0005_incident_scope.sql) — the handoff credential blocker cannot see these and would release a credential it should withhold.`,
+    );
+  }
+
+  const [staleQueue] = await sql<{ n: number }[]>`
+    select
+      (select count(*)::int from evaluation_job where tenant_id = ${tenantId}) +
+      (select count(*)::int from outbox_event where tenant_id = ${tenantId}) as n
+  `;
+  if ((staleQueue?.n ?? 0) > 0) {
+    throw new Error(
+      `seed integrity: ${staleQueue!.n} stale evaluation_job/outbox_event row(s) remain for tenant ${tenantId} after clearTenantData — ` +
+        `a pending job may reference a deleted asset id and run against the freshly seeded corpus.`,
+    );
+  }
+
+  const [dupDetector] = await sql<{ n: number }[]>`
+    select count(*)::int as n from (
+      select incident_id, detector_id, count(*) as c
+        from incident_finding
+        where incident_id in (select id from incident where tenant_id = ${tenantId})
+        group by incident_id, detector_id
+        having count(*) > 1
+    ) dupes
+  `;
+  if ((dupDetector?.n ?? 0) > 0) {
+    throw new Error(
+      `seed integrity: ${dupDetector!.n} incident(s) for tenant ${tenantId} have two or more incident_finding rows sharing a detector_id — ` +
+        `this would have violated unique(incident_id, detector_id) at insert time; something is bypassing that constraint.`,
+    );
+  }
 }
 
 /** Convenience: generate and insert in one call. Kept separate from `generate()` so a caller

@@ -387,6 +387,14 @@ function buildDeal(params: {
   const windowStartDate = businessNudge(rng, offeredAtMs); // signature-adjacent
   const windowStartBare = new Date(windowStartDate).toISOString().slice(0, 10);
   const windowEndBare = new Date(windowStartDate + durationDays * DAY_MS).toISOString().slice(0, 10);
+  // Computed early (not just in the 'imported' section below) so the authorization attestations
+  // can attest PRECISE instants that exactly match this window's real resolved boundaries —
+  // bare-date strings parsed naively (no timezone) would drift from the timezone-aware boundary
+  // by up to the UTC offset, which is exactly the kind of gap that would make a healthy,
+  // inside-the-window delivery evaluate as `deliveredOutside` in lib/engine/coverage.ts.
+  const resolvedWindow = resolveWindow({
+    start: windowStartBare, end: windowEndBare, endInclusive: true, timezone: controllingTimezone,
+  });
 
   const priceUsd = computePriceUsd(
     rng,
@@ -501,15 +509,37 @@ function buildDeal(params: {
     id: authorizationId, tenant_id: tenantId, license_term_id: licenseTermId, method,
     credentialPlain, platform_revoked_at: null, created_at: iso(authorizedAtMs),
   };
-  // Creator attests the authorization window they granted — matches the license (no drama here;
-  // conflicting attestations are reserved for the hand-authored hero scenario in curated.ts).
-  result.attestations.push({
-    id: uuidFrom(idRng), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
-    claim_key: 'authorization.window_end', normalized_value: windowEndBare, attesting_party: 'creator',
-    attestor_id: asset.creator.id, recorded_by_actor_id: 'system:onboarding', method: 'typed_attestation',
-    evidence_ref: null, observed_at: iso(authorizedAtMs), recorded_at: iso(authorizedAtMs),
-    supersedes_id: null, revoked_at: null,
-  });
+  // Creator attests BOTH ends of the authorization window they granted — matches the license (no
+  // drama here; conflicting attestations are reserved for the hand-authored hero scenario in
+  // curated.ts). PRECISE instants (resolvedWindow, not the bare-date written form) so a healthy
+  // delivery inside this window can never read as `deliveredOutside` in lib/engine/coverage.ts
+  // purely from a timezone-parsing mismatch between the license's written form and the
+  // attestation's normalized_value.
+  //
+  // lib/engine/coverage.ts requires BOTH authorization.window_start AND authorization.window_end
+  // to be independently corroborated (agreeing, current) by BOTH creator and buyer before the
+  // authorization edge is `satisfied` — a creator-only, window_end-only attestation (the previous
+  // version of this file) can NEVER prove coverage, no matter how healthy the deal actually is.
+  const authWindowStartIso = iso(resolvedWindow.startMs);
+  const authWindowEndIso = iso(resolvedWindow.endExclusiveMs - 1); // last covered instant, inclusive
+  const creatorStartAttId = uuidFrom(idRng);
+  const creatorEndAttId = uuidFrom(idRng);
+  result.attestations.push(
+    {
+      id: creatorStartAttId, tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+      claim_key: 'authorization.window_start', normalized_value: authWindowStartIso, attesting_party: 'creator',
+      attestor_id: asset.creator.id, recorded_by_actor_id: 'system:onboarding', method: 'typed_attestation',
+      evidence_ref: null, observed_at: iso(authorizedAtMs), recorded_at: iso(authorizedAtMs),
+      supersedes_id: null, revoked_at: null,
+    },
+    {
+      id: creatorEndAttId, tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+      claim_key: 'authorization.window_end', normalized_value: authWindowEndIso, attesting_party: 'creator',
+      attestor_id: asset.creator.id, recorded_by_actor_id: 'system:onboarding', method: 'typed_attestation',
+      evidence_ref: null, observed_at: iso(authorizedAtMs), recorded_at: iso(authorizedAtMs),
+      supersedes_id: null, revoked_at: null,
+    },
+  );
   result.stage = 'authorized';
   if (stageRank[targetStage] < stageRank['imported']) return result;
 
@@ -535,11 +565,30 @@ function buildDeal(params: {
     created_at: iso(importedAtMs),
   };
   result.stage = 'imported';
+  result.windowEndMs = resolvedWindow.endExclusiveMs; // resolvedWindow computed early, see above
 
-  const resolvedWindow = resolveWindow({
-    start: windowStartBare, end: windowEndBare, endInclusive: true, timezone: controllingTimezone,
-  });
-  result.windowEndMs = resolvedWindow.endExclusiveMs;
+  // Buyer's ORIGINAL corroborating attestation, read straight off the same CSV import — agrees
+  // with the creator's values exactly (this is the healthy path; the hero scenario in curated.ts
+  // is where these deliberately disagree). Without this half, `isProven()` can never be true no
+  // matter how fresh the creator's side is — a one-sided attestation is `one_sided_only`, not proof.
+  const buyerStartAttId = uuidFrom(idRng);
+  const buyerEndAttId = uuidFrom(idRng);
+  result.attestations.push(
+    {
+      id: buyerStartAttId, tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+      claim_key: 'authorization.window_start', normalized_value: authWindowStartIso, attesting_party: 'buyer',
+      attestor_id: destination.id, recorded_by_actor_id: 'buyer-ops', method: 'csv_import',
+      evidence_ref: artifactId, observed_at: iso(importedAtMs), recorded_at: iso(importedAtMs),
+      supersedes_id: null, revoked_at: null,
+    },
+    {
+      id: buyerEndAttId, tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+      claim_key: 'authorization.window_end', normalized_value: authWindowEndIso, attesting_party: 'buyer',
+      attestor_id: destination.id, recorded_by_actor_id: 'buyer-ops', method: 'csv_import',
+      evidence_ref: artifactId, observed_at: iso(importedAtMs), recorded_at: iso(importedAtMs),
+      supersedes_id: null, revoked_at: null,
+    },
+  );
 
   // A small fraction of imports never actually deliver — the creative is rejected pre-flight.
   // `targetStage` tops out at 'imported' (there is no separate 'delivered' target bucket): the
@@ -568,6 +617,44 @@ function buildDeal(params: {
     status = 'active';
     lastDeliveredAtMs = demoNowMs - uniform(rng, 0, 20) * HOUR_MS;
     result.stage = 'delivered';
+
+    // A RECENT reconfirmation pair, superseding the originals, so both parties are CURRENT as of
+    // demoNow regardless of how long ago the deal actually got authorized/imported — some cohorts
+    // are 100+ days old, well past the 30-day default SLA (lib/contract/attestation.ts). This is
+    // what lets a genuinely healthy, currently-delivering deal actually reach `verdict ===
+    // 'covered'` when evaluated through the real evaluateCoverage() — periodic re-attestation on
+    // an active flight is realistic, not just a test fixture.
+    const reconfirmAtMs = clamp(demoNowMs - uniform(rng, 0.5, 8) * DAY_MS, importedAtMs + HOUR_MS, demoNowMs);
+    result.attestations.push(
+      {
+        id: uuidFrom(idRng), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+        claim_key: 'authorization.window_start', normalized_value: authWindowStartIso, attesting_party: 'creator',
+        attestor_id: asset.creator.id, recorded_by_actor_id: 'system:onboarding', method: 'typed_attestation',
+        evidence_ref: null, observed_at: iso(reconfirmAtMs), recorded_at: iso(reconfirmAtMs),
+        supersedes_id: creatorStartAttId, revoked_at: null,
+      },
+      {
+        id: uuidFrom(idRng), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+        claim_key: 'authorization.window_end', normalized_value: authWindowEndIso, attesting_party: 'creator',
+        attestor_id: asset.creator.id, recorded_by_actor_id: 'system:onboarding', method: 'typed_attestation',
+        evidence_ref: null, observed_at: iso(reconfirmAtMs), recorded_at: iso(reconfirmAtMs),
+        supersedes_id: creatorEndAttId, revoked_at: null,
+      },
+      {
+        id: uuidFrom(idRng), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+        claim_key: 'authorization.window_start', normalized_value: authWindowStartIso, attesting_party: 'buyer',
+        attestor_id: destination.id, recorded_by_actor_id: 'buyer-ops', method: 'screenshot',
+        evidence_ref: null, observed_at: iso(reconfirmAtMs), recorded_at: iso(reconfirmAtMs),
+        supersedes_id: buyerStartAttId, revoked_at: null,
+      },
+      {
+        id: uuidFrom(idRng), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+        claim_key: 'authorization.window_end', normalized_value: authWindowEndIso, attesting_party: 'buyer',
+        attestor_id: destination.id, recorded_by_actor_id: 'buyer-ops', method: 'screenshot',
+        evidence_ref: null, observed_at: iso(reconfirmAtMs), recorded_at: iso(reconfirmAtMs),
+        supersedes_id: buyerEndAttId, revoked_at: null,
+      },
+    );
   } else {
     // Correctly wound down — either the campaign simply ended, or the window lapsed and the
     // ad was (correctly) paused/ended at or before the boundary. No incident: this is the

@@ -780,6 +780,131 @@ export function buildCurated(
     note({ id: v2Id, entity: 'license_term_version', label: 'Renewal-gap fixture — v2 starts 12 days after v1 ended', note: 'A deliberate, real gap (not an off-by-one): v2.window_start is 12 days after v1\'s resolved window_end, with delivery correctly paused throughout. Exercises RENEWAL_GAP as a SEV-2 deadline incident, resolved once the renewal is signed.' });
   }
 
+  // =========================================================================================
+  // HEALTHY REFERENCE — a deliberately CLEAN, currently-delivering deal, built specifically so
+  // an invariant test can call the real evaluateCoverage() and assert `verdict === 'covered'`
+  // without depending on which background deal happened to avoid every edge that the engine
+  // marks unproven BY DESIGN (an account_level authorization, a spend cap the flight might
+  // exceed, or a 'claims'/'exclusivity' control the engine has no evaluation branch for — see
+  // lib/engine/coverage.ts's own "EXHAUSTIVE" section). This one has none of those: spark_code
+  // authorization, no spend cap, only 'time' and 'advertiser' controls, four fresh mutually
+  // agreeing attestations, and delivery strictly inside both the licence and authorization
+  // windows. If this ever stops evaluating to `covered`, the corpus's healthy-majority property
+  // is broken for real, not just for this one fixture.
+  // =========================================================================================
+  {
+    const brand = brandByName('Cadence Devices');
+    const destination = destinationFor(brand.id);
+    const creatorId = cid('healthy.creator');
+    corpus.creators.push({
+      id: creatorId, tenant_id: tenantId, handle: 'nadia.builds', display_name: 'Nadia Okafor',
+      followers: 74_000, baseline_er: 0.033, locale: 'en-US', timezone: 'America/New_York',
+      category: 'tech', is_minor: false, email: 'nadia.okafor@creatormail.example',
+      created_at: iso(daysAgo(230)),
+    });
+    const assetId = cid('healthy.asset');
+    const postedAtMs = daysAgo(50);
+    corpus.licensedAssets.push({
+      id: assetId, tenant_id: tenantId, creator_id: creatorId, platform: 'tiktok',
+      platform_url: `https://www.tiktok.com/@nadia.builds/video/${digits('healthy.asset.videoid', 19)}`,
+      caption: 'Desk hub cable routing, start to finish — the setup everyone keeps asking about.',
+      posted_at: iso(postedAtMs), duration_s: 47, music_source: 'commercial_library', features_minor: false,
+      created_at: iso(postedAtMs + HOUR_MS),
+    });
+
+    const licenseTermId = cid('healthy.licenseterm');
+    const windowStartMs = daysAgo(15);
+    const windowStartBare = bare(windowStartMs);
+    const windowEndBare = bare(windowStartMs + 30 * DAY_MS); // ends 15 days from now — comfortably still open
+    const controllingTimezone = 'America/New_York';
+    corpus.licenseTerms.push({ id: licenseTermId, tenant_id: tenantId, licensed_asset_id: assetId, destination_id: destination.id, creator_id: creatorId, created_at: iso(windowStartMs) });
+    const v1Id = cid('healthy.ltv1');
+    corpus.licenseTermVersions.push({
+      id: v1Id, tenant_id: tenantId, license_term_id: licenseTermId, version_no: 1, start_trigger: 'signature',
+      window_start: windowStartBare, window_end: windowEndBare, end_inclusive: true, controlling_timezone: controllingTimezone,
+      contract_terminated_at: null, price_usd: 3400, effective_from: iso(windowStartMs), supersedes_id: null, created_at: iso(windowStartMs),
+    });
+    // ONLY 'time' and 'advertiser' controls — no spend cap, no claims, no exclusivity. Those are
+    // exactly the constraint kinds lib/engine/coverage.ts knows how to evaluate; anything else
+    // reads as unproven by design, which would sink this fixture's whole purpose.
+    addClauseAndControl({
+      licenseTermId, licenseTermVersionId: v1Id, clauseNumber: '1.1',
+      text: `Licensed use runs from ${windowStartBare} through ${windowEndBare}, inclusive, ${controllingTimezone} time.`,
+      constraint: { k: 'time', start: windowStartBare, end: windowEndBare, inclusive: true, tz: controllingTimezone },
+      createdAt: iso(windowStartMs),
+    });
+    addClauseAndControl({
+      licenseTermId, licenseTermVersionId: v1Id, clauseNumber: '2.1',
+      text: `Use is authorized only in the named destination account(s) of ${destination.legal_entity}.`,
+      constraint: { k: 'advertiser', legalEntity: destination.legal_entity, businessCenterId: destination.business_center_id, adAccountIds: destination.ad_account_ids },
+      createdAt: iso(windowStartMs),
+    });
+
+    const contentHash = sha256(`${v1Id}|healthy`);
+    corpus.acceptanceRecords.push(
+      { id: cid('healthy.acceptance.creator'), tenant_id: tenantId, license_term_version_id: v1Id, party: 'creator', typed_name: 'Nadia Okafor', content_hash: contentHash, accepted_at: iso(windowStartMs), ip_hash: sha256('ip:healthy.creator').slice(0, 32) },
+      { id: cid('healthy.acceptance.buyer'), tenant_id: tenantId, license_term_version_id: v1Id, party: 'buyer', typed_name: `${destination.legal_entity} media desk`, content_hash: contentHash, accepted_at: iso(windowStartMs + DAY_MS), ip_hash: sha256('ip:healthy.destination').slice(0, 32) },
+    );
+
+    const authorizedAtMs = windowStartMs + 2 * DAY_MS;
+    const authorizationId = cid('healthy.authorization');
+    corpus.authorizationGrants.push({
+      id: authorizationId, tenant_id: tenantId, license_term_id: licenseTermId, method: 'spark_code',
+      credentialPlain: demoCredential(1006), platform_revoked_at: null, created_at: iso(authorizedAtMs),
+    });
+
+    // FOUR fresh, mutually agreeing attestations — both claim keys, both parties. This is the
+    // exact gap the security review found: creator-only, window_end-only attestations can NEVER
+    // make this edge `satisfied`, no matter how healthy the underlying deal is.
+    const resolved = resolveWindow({ start: windowStartBare, end: windowEndBare, endInclusive: true, timezone: controllingTimezone });
+    const authWindowStartIso = iso(resolved.startMs);
+    const authWindowEndIso = iso(resolved.endExclusiveMs - 1);
+    const attestedAtMs = daysAgo(2); // recent — comfortably inside the 30-day default SLA
+    const mkAttestation = (party: 'creator' | 'buyer', claimKey: 'authorization.window_start' | 'authorization.window_end', value: string, label: string) => ({
+      id: cid(`healthy.attestation.${label}`), tenant_id: tenantId, subject_type: 'authorization', subject_id: authorizationId,
+      claim_key: claimKey, normalized_value: value, attesting_party: party,
+      attestor_id: party === 'creator' ? creatorId : destination.id,
+      recorded_by_actor_id: party === 'creator' ? 'system:onboarding' : 'buyer-ops',
+      method: (party === 'creator' ? 'typed_attestation' : 'screenshot') as const,
+      evidence_ref: null, observed_at: iso(attestedAtMs), recorded_at: iso(attestedAtMs),
+      supersedes_id: null, revoked_at: null,
+    });
+    corpus.attestations.push(
+      mkAttestation('creator', 'authorization.window_start', authWindowStartIso, 'creator.start'),
+      mkAttestation('creator', 'authorization.window_end', authWindowEndIso, 'creator.end'),
+      mkAttestation('buyer', 'authorization.window_start', authWindowStartIso, 'buyer.start'),
+      mkAttestation('buyer', 'authorization.window_end', authWindowEndIso, 'buyer.end'),
+    );
+
+    const importedAtMs = authorizedAtMs + 3 * DAY_MS;
+    const evidenceId = cid('healthy.evidence.import');
+    corpus.evidenceArtifacts.push({
+      id: evidenceId, tenant_id: tenantId, sha256: sha256(`healthy-import:${assetId}`),
+      filename: `tiktok-ads-manager-spark-export_cadence-devices-healthy-ref_${bare(importedAtMs)}.csv`,
+      content_type: 'text/csv', byte_size: 2010, uploaded_by: 'buyer-ops', uploaded_at: iso(importedAtMs),
+    });
+    const manifestId = cid('healthy.importmanifest');
+    corpus.importManifests.push({ id: manifestId, tenant_id: tenantId, destination_id: destination.id, artifact_id: evidenceId, dialect: 'tiktok_ads_manager_v3', row_count: 1, committed_at: iso(importedAtMs) });
+    const creativeVersionId = cid('healthy.creativeversion');
+    corpus.creativeVersions.push({ id: creativeVersionId, tenant_id: tenantId, licensed_asset_id: assetId, observed_label: `Ads Manager creative — nadia.builds — ${bare(importedAtMs)}`, edits: {}, created_at: iso(importedAtMs) });
+
+    const firstDeliveredAtMs = daysAgo(10);
+    const lastDeliveredAtMs = daysAgo(0.1); // both strictly inside the licence/authorization window
+    corpus.observedAds.push({
+      id: cid('healthy.ad1'), tenant_id: tenantId, manifest_id: manifestId, ad_account_id: destination.ad_account_ids[0],
+      campaign_id: digits('healthy.ad1.campaign', 19), ad_group_id: digits('healthy.ad1.adgroup', 19), ad_id: digits('healthy.ad1.adid', 19),
+      creative_version_id: creativeVersionId, status: 'active', first_delivered_at: iso(firstDeliveredAtMs),
+      last_delivered_at: iso(lastDeliveredAtMs), spend_usd: 5_240.5, impressions: 610_000, clicks: 7_320, conversions: 268,
+    });
+
+    corpus.dealStageByAssetId[assetId] = 'delivered';
+    corpus.deliveredCount += 1;
+    note({
+      id: assetId, entity: 'licensed_asset', label: 'Healthy reference deal — Nadia Okafor × Cadence Devices',
+      note: 'Deliberately clean, currently-delivering deal with four fresh mutually-agreeing attestations (both claim keys, both parties) and no unproven-by-design controls (no account_level grant, no spend cap, no claims/exclusivity clause). Exists so an invariant test can call the real evaluateCoverage() and assert verdict === "covered" without depending on which background deal happened to dodge every edge the engine marks unproven by construction.',
+    });
+  }
+
   // Every licensed_asset gets organic metrics history, curated ones included — otherwise the
   // hero post would be the one asset in the whole corpus with no engagement time series.
   {

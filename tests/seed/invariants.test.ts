@@ -10,6 +10,8 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { generate } from '@/lib/seed/generate';
 import { buildCurated } from '@/lib/seed/curated';
@@ -24,6 +26,8 @@ import { resolveWindow, windowContains } from '@/lib/contract/time';
 import { DEMO_TENANT_ID, DEMO_CREDENTIAL_PREFIX } from '@/lib/contract/tenant';
 import { jsonbParam, readJsonb } from '@/lib/db';
 import type { DemoInstant } from '@/lib/contract/clock';
+import { evaluateCoverage, type EvaluationInput } from '@/lib/engine/coverage';
+import type { CompiledControl } from '@/lib/contract/constraints';
 
 const DEMO_NOW = '2026-09-04T18:00:00.000Z';
 const SEED = 20260904;
@@ -928,6 +932,130 @@ describe('incident_finding detector_id uniqueness (unique(incident_id, detector_
 });
 
 // ---------------------------------------------------------------------------
+// Healthy deals actually evaluate as covered — through the REAL engine.
+//
+// This is the test that would have caught the security-review finding: generate.ts wrote only
+// the creator's authorization.window_end attestation, omitting window_start entirely and buyer
+// corroboration completely, so the authorization edge could never be `satisfied` for ANY seeded
+// deal — the corpus's headline "~70-80% clear" property was fiction no matter how healthy a deal
+// looked from the outside, because nothing could ever prove out as covered.
+// ---------------------------------------------------------------------------
+
+describe('healthy deals evaluate to covered through the real evaluateCoverage()', () => {
+  const asOf = DEMO_NOW as DemoInstant;
+
+  it('the curated healthy-reference deal (deliberately clean, no unproven-by-design controls) evaluates to verdict === "covered"', () => {
+    const input = buildEvaluationInputForDeal(corpus, 'nadia.builds');
+    const graph = evaluateCoverage(input, asOf);
+    const authEdge = graph.edges.find((e) => e.predicate === 'delivery_within_authorization_window')!;
+    expect(authEdge.state).toBe('satisfied');
+    expect(graph.verdict).toBe('covered');
+  });
+
+  it('the healthy-reference deal has four attestations: both claim keys, both parties, mutually agreeing', () => {
+    const creator = corpus.creators.find((c) => c.handle === 'nadia.builds')!;
+    const auth = corpus.authorizationGrants.find(
+      (a) => a.license_term_id === corpus.licenseTerms.find((lt) => lt.creator_id === creator.id)!.id,
+    )!;
+    const relevant = corpus.attestations.filter((a) => a.subject_type === 'authorization' && a.subject_id === auth.id);
+    expect(relevant.length).toBe(4);
+    const byKeyParty = new Map(relevant.map((a) => [`${a.claim_key}:${a.attesting_party}`, a]));
+    for (const claimKey of ['authorization.window_start', 'authorization.window_end']) {
+      const c = byKeyParty.get(`${claimKey}:creator`)!;
+      const b = byKeyParty.get(`${claimKey}:buyer`)!;
+      expect(c).toBeTruthy();
+      expect(b).toBeTruthy();
+      expect(c.normalized_value).toBe(b.normalized_value);
+    }
+  });
+
+  it('every background "delivered" (currently active) deal has both claim keys corroborated by both parties, fresh', () => {
+    // Broader regression guard beyond the one curated fixture: EVERY currently-live background
+    // deal must carry the full four-attestation set, or the fix only worked for the one fixture.
+    const deliveredAssetIds = Object.entries(corpus.meta.dealStageByAssetId)
+      .filter(([, stage]) => stage === 'delivered')
+      .map(([id]) => id);
+    expect(deliveredAssetIds.length).toBeGreaterThan(0);
+    const nowMs = Date.parse(DEMO_NOW);
+    let checked = 0;
+    for (const assetId of deliveredAssetIds) {
+      const licenseTerm = corpus.licenseTerms.find((lt) => lt.licensed_asset_id === assetId);
+      const auth = licenseTerm && corpus.authorizationGrants.find((a) => a.license_term_id === licenseTerm.id);
+      if (!auth) continue; // curated fixtures reached via a different path — covered by their own tests
+      const relevant = corpus.attestations.filter((a) => a.subject_type === 'authorization' && a.subject_id === auth.id);
+      const byKeyParty = new Map(relevant.map((a) => [`${a.claim_key}:${a.attesting_party}`, a]));
+      for (const claimKey of ['authorization.window_start', 'authorization.window_end']) {
+        const c = byKeyParty.get(`${claimKey}:creator`)!;
+        const b = byKeyParty.get(`${claimKey}:buyer`)!;
+        expect(c, `missing creator ${claimKey} for asset ${assetId}`).toBeTruthy();
+        expect(b, `missing buyer ${claimKey} for asset ${assetId}`).toBeTruthy();
+        expect(c.normalized_value).toBe(b.normalized_value);
+        // Fresh relative to demoNow — well inside the 30-day default SLA (lib/contract/attestation.ts).
+        expect(nowMs - Date.parse(c.observed_at)).toBeLessThan(30 * 24 * 3_600_000);
+        expect(nowMs - Date.parse(b.observed_at)).toBeLessThan(30 * 24 * 3_600_000);
+      }
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it('the attested authorization window matches the licence window exactly, so a healthy in-window delivery is never `deliveredOutside`', () => {
+    const input = buildEvaluationInputForDeal(corpus, 'nadia.builds');
+    const licence = resolveWindow({
+      start: input.licenseTermVersion.windowStart, end: input.licenseTermVersion.windowEnd,
+      endInclusive: input.licenseTermVersion.endInclusive, timezone: input.licenseTermVersion.controllingTimezone,
+    });
+    const endAtt = input.attestations.find((a) => a.claimKey === 'authorization.window_end' && a.attestingParty === 'creator')!;
+    const startAtt = input.attestations.find((a) => a.claimKey === 'authorization.window_start' && a.attestingParty === 'creator')!;
+    expect(Date.parse(String(startAtt.normalizedValue))).toBe(licence.startMs);
+    expect(Date.parse(String(endAtt.normalizedValue)) + 1).toBe(licence.endExclusiveMs);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reset hygiene — evaluation_job / outbox_event must not survive a clear.
+//
+// There is no live Postgres in this sandbox to seed and re-seed against, so this is a STATIC
+// regression guard: it reads insert.ts's own source and asserts the fix is textually present, in
+// the right order. It cannot substitute for actually running a reset against a real database, but
+// it fails loudly the moment someone deletes or reorders these two lines.
+// ---------------------------------------------------------------------------
+
+describe('reset clears stale evaluation-queue rows (evaluation_job, outbox_event)', () => {
+  const insertSrc = readFileSync(
+    fileURLToPath(new URL('../../lib/seed/insert.ts', import.meta.url)),
+    'utf8',
+  );
+
+  it('clearTenantData deletes both tables, tenant-scoped', () => {
+    expect(insertSrc).toMatch(/delete from evaluation_job where tenant_id = \$\{tenantId\}/);
+    expect(insertSrc).toMatch(/delete from outbox_event where tenant_id = \$\{tenantId\}/);
+  });
+
+  it('evaluation_job (the child, event_id -> outbox_event) is deleted BEFORE outbox_event (the parent)', () => {
+    const evalIdx = insertSrc.indexOf('delete from evaluation_job');
+    const outboxIdx = insertSrc.indexOf('delete from outbox_event');
+    expect(evalIdx).toBeGreaterThan(-1);
+    expect(outboxIdx).toBeGreaterThan(-1);
+    expect(evalIdx).toBeLessThan(outboxIdx);
+  });
+
+  it('both deletes live inside clearTenantData(), not somewhere disconnected from the reset transaction', () => {
+    const fnStart = insertSrc.indexOf('async function clearTenantData');
+    const fnEnd = insertSrc.indexOf('\n}', fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    const body = insertSrc.slice(fnStart, fnEnd);
+    expect(body).toContain('delete from evaluation_job');
+    expect(body).toContain('delete from outbox_event');
+  });
+
+  it('insert.ts asserts post-insert that no stale evaluation_job/outbox_event rows remain for the tenant', () => {
+    expect(insertSrc).toContain('assertSeedIntegrity');
+    expect(insertSrc).toMatch(/from evaluation_job where tenant_id = \$\{tenantId\}\) \+/);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // The hero scenario, precisely
 // ---------------------------------------------------------------------------
 
@@ -1157,6 +1285,90 @@ function forLane(i: Pick<IncidentRow, 'severity' | 'state' | 'runbook_deadline' 
     runbookDeadline: i.runbook_deadline,
     suppressedUntil: i.suppressed_until,
     safeThrough: i.safe_through,
+  };
+}
+
+/**
+ * Maps a seeded deal (found by its creator's handle) into the real engine's `EvaluationInput`
+ * shape, so a test can run it through the ACTUAL `evaluateCoverage()` rather than re-implementing
+ * (and potentially re-getting-wrong) the engine's own rules. Assumes the deal reached 'imported'+
+ * (has an authorization_grant, an observed_ad, and a creative_version) — throws with a clear
+ * message otherwise, since that itself would mean the fixture this is called on regressed.
+ */
+function buildEvaluationInputForDeal(c: SeedCorpus, creatorHandle: string): EvaluationInput {
+  const creator = c.creators.find((cr) => cr.handle === creatorHandle);
+  if (!creator) throw new Error(`buildEvaluationInputForDeal: no creator with handle ${creatorHandle}`);
+  const asset = c.licensedAssets.find((a) => a.creator_id === creator.id);
+  if (!asset) throw new Error(`buildEvaluationInputForDeal: no licensed_asset for ${creatorHandle}`);
+  const licenseTerm = c.licenseTerms.find((lt) => lt.licensed_asset_id === asset.id);
+  if (!licenseTerm) throw new Error(`buildEvaluationInputForDeal: no license_term for ${creatorHandle}`);
+  const ltv = c.licenseTermVersions
+    .filter((v) => v.license_term_id === licenseTerm.id)
+    .sort((a, b) => b.version_no - a.version_no)[0];
+  if (!ltv) throw new Error(`buildEvaluationInputForDeal: no license_term_version for ${creatorHandle}`);
+  const auth = c.authorizationGrants.find((a) => a.license_term_id === licenseTerm.id);
+  if (!auth) throw new Error(`buildEvaluationInputForDeal: no authorization_grant for ${creatorHandle}`);
+  const destination = c.destinations.find((d) => d.id === licenseTerm.destination_id)!;
+  const observedAd = c.observedAds.find(
+    (a) => c.creativeVersions.some((cv) => cv.id === a.creative_version_id && cv.licensed_asset_id === asset.id),
+  );
+  if (!observedAd) throw new Error(`buildEvaluationInputForDeal: no observed_ad for ${creatorHandle}`);
+  const creativeVersion = c.creativeVersions.find((cv) => cv.id === observedAd.creative_version_id)!;
+
+  const creatorAccepted = c.acceptanceRecords.some((r) => r.license_term_version_id === ltv.id && r.party === 'creator');
+  const buyerAccepted = c.acceptanceRecords.some((r) => r.license_term_version_id === ltv.id && r.party === 'buyer');
+  const creatorHash = c.acceptanceRecords.find((r) => r.license_term_version_id === ltv.id && r.party === 'creator')?.content_hash ?? null;
+  const buyerHash = c.acceptanceRecords.find((r) => r.license_term_version_id === ltv.id && r.party === 'buyer')?.content_hash ?? null;
+
+  const clauseTextByVersionId = new Map(c.clauses.map((cl) => [cl.clause_version_id, cl] as const));
+  const compiledControls: CompiledControl[] = c.compiledControls
+    .filter((cc) => cc.license_term_version_id === ltv.id)
+    .map((cc) => ({
+      obligationInstanceId: cc.obligation_instance_id,
+      licenseTermId: licenseTerm.id,
+      constraint: cc.constraint_json as CompiledControl['constraint'],
+      sourceClauseVersionId: cc.source_clause_version_id,
+      sourceClauseNumber: clauseTextByVersionId.get(cc.source_clause_version_id)?.clause_number ?? '',
+    }));
+
+  const attestations: Attestation[] = c.attestations
+    .filter((a) => a.subject_type === 'authorization' && a.subject_id === auth.id)
+    .map((a) => ({
+      id: a.id, tenantId: a.tenant_id, subjectType: a.subject_type, subjectId: a.subject_id,
+      claimKey: a.claim_key as Attestation['claimKey'], normalizedValue: a.normalized_value,
+      attestingParty: a.attesting_party, attestorId: a.attestor_id, recordedByActorId: a.recorded_by_actor_id,
+      method: a.method, evidenceRef: a.evidence_ref, observedAt: a.observed_at, recordedAt: a.recorded_at,
+      supersedesId: a.supersedes_id, revokedAt: a.revoked_at,
+    }));
+
+  return {
+    tenantId: c.tenant.id,
+    licensedAssetId: asset.id,
+    licensedAssetLabel: `${creator.handle} — "${asset.caption.slice(0, 40)}"`,
+    licenseTermVersion: {
+      id: ltv.id, licenseTermId: licenseTerm.id, startTrigger: ltv.start_trigger,
+      windowStart: ltv.window_start, windowEnd: ltv.window_end, endInclusive: ltv.end_inclusive,
+      controllingTimezone: ltv.controlling_timezone, contractTerminatedAt: ltv.contract_terminated_at,
+      acceptedByCreator: creatorAccepted, acceptedByBuyer: buyerAccepted,
+      acceptanceHashCreator: creatorHash, acceptanceHashBuyer: buyerHash,
+    },
+    compiledControls,
+    authorization: { id: auth.id, method: auth.method, platformRevokedAt: auth.platform_revoked_at },
+    destination: {
+      id: destination.id, legalEntity: destination.legal_entity, businessCenterId: destination.business_center_id,
+      adAccountIds: destination.ad_account_ids,
+    },
+    observedAd: {
+      adAccountId: observedAd.ad_account_id, campaignId: observedAd.campaign_id,
+      adGroupId: observedAd.ad_group_id, adId: observedAd.ad_id,
+      id: observedAd.id, status: observedAd.status,
+      firstDeliveredAt: observedAd.first_delivered_at, lastDeliveredAt: observedAd.last_delivered_at,
+      spendUsd: observedAd.spend_usd, creativeVersionId: creativeVersion.id,
+      creativeDerivesFromAssetId: creativeVersion.licensed_asset_id, creativeEdits: creativeVersion.edits as EvaluationInput['observedAd']['creativeEdits'],
+      geo: [],
+    },
+    attestations,
+    windDown: null,
   };
 }
 
