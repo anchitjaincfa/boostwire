@@ -731,7 +731,12 @@ describe('portal identity + workflow', () => {
     for (const c of corpus.creators) {
       const u = creatorUsersById.get(c.id);
       expect(u).toBeTruthy();
-      expect(u!.email).toBe(c.email);
+      // NOT `toBe(c.email)`. A portal LOGIN identity is not the creator's CONTACT address: the
+      // corpus deliberately contains an agency-shared management address and near-duplicate
+      // personas whose derived contact emails collide, and app_user has unique (tenant_id, email).
+      // What must hold is that the account is unique, traceable to the creator, and unambiguous.
+      expect(u!.email).toContain(c.handle);
+      expect(u!.email).toContain(c.id.slice(0, 8));
       expect(u!.display_name).toBe(c.display_name);
       expect(u!.password_hash).toBeNull(); // creators use magic links, never a password
     }
