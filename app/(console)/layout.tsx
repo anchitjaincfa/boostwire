@@ -9,6 +9,19 @@ import { loadTenantClock } from "@/lib/console/clock";
 import { DEMO_TENANT_ID } from "@/lib/contract/tenant";
 
 /**
+ * NEVER statically prerendered.
+ *
+ * Without this the console is rendered at BUILD time — against whatever the database held then,
+ * which was nothing — and Vercel serves that snapshot forever (x-vercel-cache: HIT). A rights
+ * console showing a cached instant is worse than one showing an error: the whole product exists to
+ * say what is true RIGHT NOW, and a stale coverage verdict is exactly the failure it is meant to
+ * catch in other systems.
+ */
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
+
+/**
  * The operator console shell. A distinct route group from `(marketing)` — its own nav, its own
  * header, and a persistent honest banner: this is demo software, synthetic data, no live platform
  * integration. That banner is not a dismissible toast; it stays on every console page.
