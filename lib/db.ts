@@ -64,17 +64,26 @@ export function jsonbParam(value: unknown): string {
  * bug is found in tests instead of in the UI.
  */
 export function readJsonb<T = unknown>(value: unknown, context: string): T {
+  // postgres.js already parses jsonb into a JS value. A STRING here is therefore ambiguous:
+  //
+  //   - legitimate, when the column holds a JSON string or number. `attestation.normalized_value`
+  //     does exactly that — an authorization window end is the string "2026-09-30T23:59:59.000Z".
+  //   - a bug, when a caller stringified an object and the driver stored that string as jsonb.
+  //
+  // The tell is what it parses INTO. Parsing to an object or array means someone encoded twice;
+  // failing to parse, or parsing to a primitive, means it was always just a string.
   if (typeof value !== 'string') return value as T;
+
+  let once: unknown;
   try {
-    const once = JSON.parse(value);
-    if (typeof once === 'string') {
-      throw new Error(
-        `double-encoded jsonb detected at ${context}: use jsonbParam(v) with ::text::jsonb on write`,
-      );
-    }
-    return once as T;
-  } catch (e) {
-    if (e instanceof Error && e.message.startsWith('double-encoded')) throw e;
-    throw new Error(`malformed jsonb at ${context}`);
+    once = JSON.parse(value);
+  } catch {
+    return value as T; // a plain JSON string that is not itself JSON — legitimate
   }
+  if (once !== null && (typeof once === 'object' || Array.isArray(once))) {
+    throw new Error(
+      `double-encoded jsonb detected at ${context}: use jsonbParam(v) with ::text::jsonb on write`,
+    );
+  }
+  return value as T;
 }

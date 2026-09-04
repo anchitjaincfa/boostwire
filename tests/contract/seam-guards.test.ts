@@ -89,8 +89,18 @@ describe('jsonb is never double-encoded', () => {
   });
 
   it('readJsonb throws loudly on a double-encoded value instead of returning a string', () => {
-    const doubled = JSON.stringify(JSON.stringify({ a: 1 }));
+    // The REAL symptom: an object was stringified once and bound to a bare ::jsonb placeholder,
+    // so postgres.js stored the JSON *text* as a jsonb string. Reading it back yields this.
+    const doubled = JSON.stringify({ a: 1 }); // '{"a":1}' — parses back to an OBJECT
     expect(() => readJsonb(doubled, 'attestation.normalized_value')).toThrow(/double-encoded/);
+  });
+
+  it('a legitimate JSON string value is NOT mistaken for double encoding', () => {
+    // `attestation.normalized_value` genuinely holds strings — an authorization window end is
+    // "2026-09-30T23:59:59.000Z". Treating every string as a bug would break every attestation.
+    expect(readJsonb('2026-09-30T23:59:59.000Z', 'attestation.normalized_value'))
+      .toBe('2026-09-30T23:59:59.000Z');
+    expect(readJsonb('spark_code', 'attestation.normalized_value')).toBe('spark_code');
   });
 });
 
