@@ -100,7 +100,7 @@ export async function loadHandoff(sql: Sql, handoffId: string): Promise<HandoffV
       join licensed_asset la on la.id = lt.licensed_asset_id
       join creator c on c.id = la.creator_id
       -- The authoritative destination for the AUTHORIZATION is the licence term's destination, not
-      -- the handoff's — see `destinationMismatch` above for why both are still read out.
+      -- the handoff's. See destinationMismatch above for why both are still read out.
       join advertiser_destination ad on ad.id = lt.destination_id
       left join lateral (
         select * from license_term_version v

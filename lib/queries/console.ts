@@ -186,7 +186,7 @@ export async function loadEvaluationInputs(
        where v.license_term_id = lt.id order by v.version_no desc limit 1
     ) ltv on true
     join advertiser_destination ad on ad.id = lt.destination_id
-    -- CARTESIAN PRODUCT GUARD. This join was previously `oa.tenant_id = la.tenant_id`, which paired
+    -- CARTESIAN PRODUCT GUARD. This join previously matched on tenant alone, which paired
     -- EVERY licensed asset with EVERY observed ad in the tenant. One real ad then produced a false
     -- lineage or wrong-account incident against every other asset. An observed ad belongs to the
     -- asset its creative actually derives from, and to nothing else.

@@ -442,3 +442,45 @@ describe('demo credentials are unmistakably invalid', () => {
     expect(demoCredential(7)).toMatch(/NOT-A-REAL/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Seam: a backtick inside a SQL comment TERMINATES the enclosing JS template literal.
+// Cost two CI rounds. Same shape as a CSS comment containing a star-slash: the comment syntax of
+// the inner language is invisible to the outer language's string parser.
+// ---------------------------------------------------------------------------
+describe('SQL comments never contain a backtick', () => {
+  const SRC_ROOTS = ['lib', 'app'];
+
+  function walk(dir: string, out: string[] = []): string[] {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return out;
+    }
+    for (const e of entries) {
+      const p = join(dir, e);
+      if (statSync(p).isDirectory()) walk(p, out);
+      else if (/\.(ts|tsx)$/.test(p)) out.push(p);
+    }
+    return out;
+  }
+
+  it('no `--` SQL comment line carries a backtick', () => {
+    const offenders: string[] = [];
+    for (const root of SRC_ROOTS) {
+      for (const file of walk(root)) {
+        readFileSync(file, 'utf8')
+          .split('\n')
+          .forEach((line, i) => {
+            const trimmed = line.trim();
+            // A SQL line comment inside a tagged template, not a JS `--` in code.
+            if (trimmed.startsWith('--') && trimmed.includes('`')) {
+              offenders.push(`${file}:${i + 1}`);
+            }
+          });
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+});
