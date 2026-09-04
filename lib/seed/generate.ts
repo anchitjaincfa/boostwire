@@ -1170,8 +1170,16 @@ export function generate(demoNow: string, seed: number): SeedCorpus {
   // Built from the MERGED set (background + curated) — the hero creator (Zara) and every other
   // curated creator only exist in `curated.creators`; the hero magic link references her by
   // creator.id, so she needs an app_user with that same id or the walkthrough is dead on arrival.
+  //
+  // NOTE the email: `app_user` has `unique (tenant_id, email)`, but the persona fixtures
+  // DELIBERATELY give two creators the same shared management address
+  // (roster@northshoretalent.example) — that is a real thing agencies do, and the corpus is
+  // supposed to exercise it. A shared CONTACT address is not a login IDENTITY, so the portal
+  // account is keyed on the creator's own handle while `creator.email` keeps the real address.
   const creatorAppUsers: AppUserRow[] = mergedCreators.map((c) => ({
-    id: c.id, tenant_id: tenantId, email: c.email, display_name: c.display_name,
+    id: c.id, tenant_id: tenantId,
+    email: `${c.handle}@creators.boostwire.example`,
+    display_name: c.display_name,
     role: 'creator', password_hash: null, created_at: c.created_at,
   }));
 

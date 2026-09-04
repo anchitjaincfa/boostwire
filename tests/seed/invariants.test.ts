@@ -1461,3 +1461,18 @@ function pearson(xs: number[], ys: number[]): number {
   const denom = Math.sqrt(dx2 * dy2);
   return denom === 0 ? 0 : num / denom;
 }
+
+describe('portal identities are unique even where contact addresses are shared', () => {
+  it('no two app_users share an email, despite the shared-management-email fixture', () => {
+    // `app_user` has `unique (tenant_id, email)`. Two creators deliberately share a management
+    // address, which is a real agency pattern — so the LOGIN identity has to be distinct from the
+    // CONTACT address. Seeding fell over on exactly this.
+    const emails = corpus.appUsers.map((u) => u.email);
+    expect(new Set(emails).size).toBe(emails.length);
+  });
+
+  it('the shared management contact address still exists on the creators themselves', () => {
+    const shared = corpus.creators.filter((c) => c.email === 'roster@northshoretalent.example');
+    expect(shared.length).toBe(2);
+  });
+});
